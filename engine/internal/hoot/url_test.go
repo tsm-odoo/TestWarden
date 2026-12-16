@@ -16,12 +16,17 @@ func query(t *testing.T, raw string) url.Values {
 }
 
 func TestWorkerURL(t *testing.T) {
-	plain := WorkerURL("http://localhost:8069", "/web/tests", nil, false, false, false)
+	plain := WorkerURL("http://localhost:8069", "/web/tests", nil, "", false, false, false)
 	q := query(t, plain)
-	if q.Get("loglevel") != "2" || q.Get("manual") != "true" || q.Has("bail") || q.Has("debugTest") || q.Has("id") {
+	if q.Get("loglevel") != "2" || q.Get("manual") != "true" || q.Has("bail") || q.Has("debugTest") || q.Has("id") || q.Has("headless") || q.Has("shard") {
 		t.Errorf("plain: %s", plain)
 	}
-	full := WorkerURL("http://localhost:8069", "/web/tests", []string{"0a1b2c3d", "deadbeef"}, true, true, true)
+	shard := WorkerURL("http://localhost:8069", "/web/tests", nil, "f00d", false, false, false)
+	q = query(t, shard)
+	if q.Get("shard") != "f00d" || !q.Has("headless") || q.Has("manual") {
+		t.Errorf("shard: %s", shard)
+	}
+	full := WorkerURL("http://localhost:8069", "/web/tests", []string{"0a1b2c3d", "deadbeef"}, "", true, true, true)
 	q = query(t, full)
 	if q.Get("loglevel") != "3" || q.Get("bail") != "1" || q.Get("debugTest") != "true" {
 		t.Errorf("flags: %s", full)

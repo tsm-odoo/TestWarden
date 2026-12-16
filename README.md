@@ -31,7 +31,7 @@ this doc only covers the most useful ones.
 |---|---|
 | `--suite <path-or-name>` | Which suite to run: a name (`hoot` and `livechat` are built in, more via `settings.json`). Use `--suite-path` for a literal URL path. An unknown name fails instead of running everything |
 | `-t, --test <id>` | Run a single test, by name (partial name accepted) or ID|
-| `--workers <n>` | Parallel browser contexts (default 4). Tests tagged `focus required` still run alone, on one worker after the others |
+| `--workers <n>` | Parallel browser pages (default 4). On an Odoo whose Hoot has the `shard` param, the workers share one queue of test files, each taking the next file left; otherwise each gets a fixed chunk. Tests tagged `focus required` still run alone, on one worker after the others |
 | `--fail-fast` | Stop at the first failure instead of finishing the run |
 | `--once` | Run once and exit instead of looping until a failure |
 | `--flaky-check <n>` | Repeat a single test (`-t`) N times total (split across `--workers`) without stopping on failure, then report how often it passed vs failed |

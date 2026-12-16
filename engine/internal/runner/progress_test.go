@@ -57,3 +57,22 @@ func TestProgressPartialNothingStarted(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 }
+
+// A shard page that dies loses its claimed file, which no other page runs: only the tests
+// started by none of the pages are reported, and not by the page's own share.
+func TestShardNotRun(t *testing.T) {
+	meta, ids := testMeta("t1", "t2", "t3", "t4")
+	started := newStartedSet()
+	dead := &progress{failed: map[string]bool{}}
+	dead.start("t1")
+	started.add("t1")
+	started.add("t3") // run by another page
+	started.add("t4")
+	got := dead.partial(0, nil, meta)
+	if got.passed != 0 || got.failed != 0 || got.notRun != nil {
+		t.Errorf("page partial = %+v, want an empty tally and no not run ids", got)
+	}
+	if notRun := started.notRun(ids, meta); !reflect.DeepEqual(notRun, []string{"b"}) {
+		t.Errorf("not run = %v, want [b]", notRun)
+	}
+}

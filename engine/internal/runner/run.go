@@ -6,10 +6,13 @@ package runner
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -186,6 +189,10 @@ func run(ctx context.Context, cfg Config) int {
 	// Each phase runs its chunks in parallel, one per page, and phases run one after the
 	// other within a run. Usually a single phase, plus a trailing single-worker one for tests
 	// that require focus whenever the rest is split across several workers.
+	// When Hoot supports it, the pages of a phase share all its tests instead, each claiming
+	// the next test file left: a page that is done early takes more work instead of waiting
+	// for the slowest chunk. Hoot only shares them when headless, hence not in visible mode.
+	useShard := meta.Shard && cfg.TestID == "" && !cfg.Visible && !cfg.Debug
 	var phases [][][]string
 	if cfg.TestID != "" {
 		chunks := make([][]string, singleTestWorkers)
@@ -201,6 +208,9 @@ func run(ctx context.Context, cfg Config) int {
 			chunks = SplitTests(otherIDs, cfg.Workers, cfg.MinLoad)
 		}
 		if len(chunks) > 0 {
+			if useShard {
+				chunks = shareChunks(chunks)
+			}
 			phases = append(phases, chunks)
 		}
 		if len(focusIDs) > 0 {
@@ -213,6 +223,10 @@ func run(ctx context.Context, cfg Config) int {
 	totalRuns := 0
 	for _, chunks := range phases {
 		workerCount = max(workerCount, len(chunks))
+		if useShard && len(chunks) > 1 {
+			totalRuns += len(chunks[0])
+			continue
+		}
 		for _, chunk := range chunks {
 			totalRuns += len(chunk)
 		}
@@ -238,9 +252,23 @@ func run(ctx context.Context, cfg Config) int {
 	setupOK := make([]bool, workerCount)
 	navReady := make(chan struct{}, workerCount)
 
+	// A shard is kept in IndexedDB, which pages only share within a browser context: shard
+	// pages all go in the same one (they still each get their own renderer process).
+	var sharedContext *rod.Browser
+	if useShard {
+		if sharedContext, err = rodBrowser.Incognito(); err != nil {
+			log.Error("worker_error", "worker", 0, "err", err.Error())
+			done()
+			return 2
+		}
+	}
 	for i := range workerCount {
 		go func(id int) {
-			b, err := rodBrowser.Incognito()
+			b := sharedContext
+			var err error
+			if b == nil {
+				b, err = rodBrowser.Incognito()
+			}
 			if err != nil {
 				log.Error("worker_error", "worker", id, "err", err.Error())
 				navReady <- struct{}{}
@@ -312,7 +340,12 @@ func run(ctx context.Context, cfg Config) int {
 				// about to run alone.
 				_, _ = pages[0].Activate()
 			}
-			phasePassed, phaseFailed := runPhase(ctx, chunks, pages, wcfg, onFailure)
+			phaseCfg := wcfg
+			if useShard && len(chunks) > 1 {
+				phaseCfg.shard = newShardID()
+				phaseCfg.shardStarted = newStartedSet()
+			}
+			phasePassed, phaseFailed := runPhase(ctx, chunks, pages, phaseCfg, onFailure)
 			passed += phasePassed
 			failed += phaseFailed
 		}
@@ -342,12 +375,16 @@ func run(ctx context.Context, cfg Config) int {
 func runPhase(ctx context.Context, chunks [][]string, pages []*rod.Page, wcfg workerConfig, onFailure func()) (passed, failed int) {
 	out := make(chan event, 256)
 	var runWg sync.WaitGroup
+	// First worker that failed, -1 if none.
+	var failedWorker atomic.Int64
+	failedWorker.Store(-1)
 	for i, chunk := range chunks {
 		runWg.Add(1)
 		go func(id int, ids []string, page *rod.Page) {
 			defer runWg.Done()
 			err := execPage(ctx, page, id, ids, wcfg, out)
 			if err != nil && ctx.Err() == nil {
+				failedWorker.CompareAndSwap(-1, int64(id))
 				out <- event{kind: kindError, worker: id, stack: err.Error()}
 			}
 		}(i, chunk, pages[i])
@@ -356,7 +393,31 @@ func runPhase(ctx context.Context, chunks [][]string, pages []*rod.Page, wcfg wo
 		runWg.Wait()
 		close(out)
 	}()
-	return drain(out, onFailure)
+	passed, failed = drain(out, onFailure)
+	// The files a failed shard page had claimed are not run by the others: report the tests
+	// that no page started.
+	if worker := failedWorker.Load(); wcfg.shard != "" && worker >= 0 && wcfg.multiCount == 0 {
+		if notRun := wcfg.shardStarted.notRun(chunks[0], wcfg.meta); len(notRun) > 0 {
+			log.TestsNotRun(int(worker), notRun)
+		}
+	}
+	return passed, failed
+}
+
+// Gives every page of a phase all its tests, for them to share through a Hoot shard.
+func shareChunks(chunks [][]string) [][]string {
+	all := slices.Concat(chunks...)
+	shared := make([][]string, len(chunks))
+	for i := range shared {
+		shared[i] = all
+	}
+	return shared
+}
+
+// Returns a new shard name: Hoot keeps a shard's progress in the browser profile, so each run
+// of a phase needs its own.
+func newShardID() string {
+	return rand.Text()
 }
 
 // Blocks until the user presses a key (any input on stdin) or the context is cancelled

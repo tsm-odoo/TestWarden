@@ -174,6 +174,38 @@ type workerConfig struct {
 	mobile        bool          // Hoot's mobile preset: 375x667 viewport, like Odoo's MobileWebSuite
 	console       bool          // forward console lines Hoot doesn't emit itself (log.Console)
 	workerTimeout time.Duration // fail the worker after this long without test progress; 0 disables
+	shard         string        // Hoot shard shared by the pages of a phase, which then claim its test files in turn; "" for a split by chunks
+	shardStarted  *startedSet   // with shard: the tests started by any of the pages
+}
+
+// Names of the tests started by the pages of a shard: a page only runs the files it claimed,
+// so only all of them together tell which tests never started.
+type startedSet struct {
+	mu    sync.Mutex
+	names map[string]bool
+}
+
+func newStartedSet() *startedSet {
+	return &startedSet{names: map[string]bool{}}
+}
+
+func (set *startedSet) add(name string) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	set.names[name] = true
+}
+
+// Returns the ids among testIDs whose test never started.
+func (set *startedSet) notRun(testIDs []string, meta *hoot.Metadata) []string {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	var ids []string
+	for _, id := range testIDs {
+		if !set.names[meta.TestByID[id].Name] {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // Creates a worker's page (cookie, cache, focus and viewport emulation). The caller closes it.
@@ -268,7 +300,13 @@ func execPage(
 	tally := &progress{failed: map[string]bool{}}
 	defer func() {
 		if execErr != nil && cfg.multiCount == 0 && ctx.Err() == nil {
-			out <- tally.partial(workerID, testIDs, cfg.meta)
+			// The tests a shard page never started may have run on another page: the
+			// caller reports them for all the pages at once.
+			ownIDs := testIDs
+			if cfg.shard != "" {
+				ownIDs = nil
+			}
+			out <- tally.partial(workerID, ownIDs, cfg.meta)
 		}
 	}()
 
@@ -303,6 +341,9 @@ func execPage(
 				lastTest.Store(name)
 				tally.start(name)
 				warned.start(name)
+				if cfg.shardStarted != nil {
+					cfg.shardStarted.add(name)
+				}
 				markProgress()
 				log.TestStarted(name)
 				matched = true
@@ -379,7 +420,7 @@ func execPage(
 	// batch (no point grinding through 200k more reps once one has failed) but left off for
 	// --flaky-check, which needs every repetition to run so the final ratio covers all of them.
 	bail := cfg.failFast || cfg.multiBail
-	workerURL := hoot.WorkerURL(cfg.serverURL, cfg.suitePath, nil, bail, cfg.debugTest, cfg.debugLogs)
+	workerURL := hoot.WorkerURL(cfg.serverURL, cfg.suitePath, nil, cfg.shard, bail, cfg.debugTest, cfg.debugLogs)
 	removeIDs, err := injectTestIDs(page, testIDs)
 	if err != nil {
 		return fmt.Errorf("inject test ids: %w", err)
@@ -397,8 +438,11 @@ func execPage(
 		// In debug mode Hoot doesn't report the outcome in the console.Poll for it instead.
 		go pollDebugToolbar(ctx, page, done)
 	}
-	if err := clickPlayButton(ctx, page); err != nil {
-		return err
+	// A headless (shard) runner starts on load, without its UI.
+	if cfg.shard == "" {
+		if err := clickPlayButton(ctx, page); err != nil {
+			return err
+		}
 	}
 	log.Info("worker_run", "worker", workerID)
 

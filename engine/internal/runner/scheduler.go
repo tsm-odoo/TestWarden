@@ -60,9 +60,10 @@ func FilterIDs(meta *hoot.Metadata, suiteNames []string, testID string, mobile b
 		}
 		return ids, nil
 	}
+	// In Hoot's order, so that a split keeps the tests of a file together.
 	var ids []string
-	for testID, test := range meta.TestByID {
-		if isRunnable(test.Tags, mobile) {
+	for _, testID := range meta.TestIDs {
+		if isRunnable(meta.TestByID[testID].Tags, mobile) {
 			ids = append(ids, testID)
 		}
 	}

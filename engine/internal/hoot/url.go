@@ -20,16 +20,22 @@ func MetaURL(serverURL, suitePath string) string {
 
 // Returns a URL for a worker to run a specific set of tests. bail=true adds &bail=1 to
 // stop on the first failure. debugTest=true adds &debugTest=true to pause the runner for
-// interactive debugging. debugLogs=true raises Hoot's log level from "tests" (2: test starts,
-// suite ends and failures, all the engine reads) to "debug" (3), which also logs every
-// dispatched event and assertion: only worth its cost when someone reads the page's console,
-// as each line goes through CDP to the engine.
-func WorkerURL(serverURL, suitePath string, testIDs []string, bail, debugTest, debugLogs bool) string {
+// interactive debugging. A non-empty shard runs Hoot headless, sharing its test files with
+// the other pages given the same shard, and starts it on load. debugLogs=true raises Hoot's
+// log level from "tests" (2: test starts, suite ends and failures, all the engine reads) to
+// "debug" (3), which also logs every dispatched event and assertion: only worth its cost
+// when someone reads the page's console, as each line goes through CDP to the engine.
+func WorkerURL(serverURL, suitePath string, testIDs []string, shard string, bail, debugTest, debugLogs bool) string {
 	logLevel := 2
 	if debugLogs {
 		logLevel = 3
 	}
-	base := fmt.Sprintf("%s%s?debug=assets&timeout=15000&loglevel=%d&showdetail=failed&manual=true", serverURL, suitePath, logLevel)
+	base := fmt.Sprintf("%s%s?debug=assets&timeout=15000&loglevel=%d&showdetail=failed", serverURL, suitePath, logLevel)
+	if shard != "" {
+		base += "&headless&shard=" + url.QueryEscape(shard)
+	} else {
+		base += "&manual=true"
+	}
 	if bail {
 		base += "&bail=1"
 	}

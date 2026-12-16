@@ -31,9 +31,13 @@ type SuiteTest struct {
 }
 
 type Metadata struct {
+	TestIDs        []string               `json:"testIds"` // in Hoot's registration order
 	TestByID       map[string]TestMeta    `json:"testById"`
 	SuiteByID      map[string]SuiteMeta   `json:"suiteById"`
 	TestsBySuiteID map[string][]SuiteTest `json:"testsBySuiteId"`
+	// Whether Hoot can share its test files between same-origin pages through its "shard"
+	// URL param (headless only), each page claiming the next file left.
+	Shard bool `json:"shard"`
 }
 
 const getMetadataJSFunc = `() => {
@@ -59,8 +63,9 @@ const getMetadataJSFunc = `() => {
 	}
 	const hoot = window.odoo.loader.modules.get("@web/../lib/hoot/hoot");
 	const { tests, suites } = getHootDebug(hoot);
-	const testById = {}, suiteById = {}, testsBySuiteId = {};
+	const testIds = [], testById = {}, suiteById = {}, testsBySuiteId = {};
 	for (const { id, fullName, tags } of tests.values()) {
+		testIds.push(id);
 		testById[id] = { name: fullName, tags: tags.map(t => t.id) };
 	}
 	for (const suite of suites.values()) {
@@ -68,7 +73,8 @@ const getMetadataJSFunc = `() => {
 		suiteById[id] = { name: fullName, weight };
 		testsBySuiteId[id] = getAllTests(suite);
 	}
-	return { testById, suiteById, testsBySuiteId };
+	const shard = typeof hoot.claimJobs === "function";
+	return { testIds, testById, suiteById, testsBySuiteId, shard };
 }`
 
 // Fetch opens a page, sets the auth cookie, navigates to metaURL, waits for Hoot to

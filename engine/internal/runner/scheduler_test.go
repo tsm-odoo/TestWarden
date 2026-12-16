@@ -23,6 +23,7 @@ func schedulerMeta() *hoot.Metadata {
 		return hoot.SuiteTest{ID: id, Name: tests[id].Name, Tags: tests[id].Tags}
 	}
 	return &hoot.Metadata{
+		TestIDs:  []string{"bbbbbbb1", "aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa4", "aaaaaaa5", "aaaaaaa6"},
 		TestByID: tests,
 		SuiteByID: map[string]hoot.SuiteMeta{
 			"s1": {Name: "@web"},
@@ -91,12 +92,13 @@ func TestFilterIDsBySuite(t *testing.T) {
 
 func TestFilterIDsAll(t *testing.T) {
 	meta := schedulerMeta()
+	// Hoot's order, not the map's
 	got, _ := FilterIDs(meta, nil, "", false)
-	if want := []string{"aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa6", "bbbbbbb1"}; !slices.Equal(sorted(got), want) {
+	if want := []string{"bbbbbbb1", "aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa6"}; !slices.Equal(got, want) {
 		t.Errorf("desktop: got %v", got)
 	}
 	got, _ = FilterIDs(meta, nil, "", true)
-	if want := []string{"aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa5", "bbbbbbb1"}; !slices.Equal(sorted(got), want) {
+	if want := []string{"bbbbbbb1", "aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa5"}; !slices.Equal(got, want) {
 		t.Errorf("mobile: got %v", got)
 	}
 }
