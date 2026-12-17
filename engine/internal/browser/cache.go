@@ -187,7 +187,11 @@ func handleFetchPaused(page *rod.Page, e *proto.FetchRequestPaused, serveURL str
 		if key != "" {
 			if entry, hit := globalCache.get(key); hit {
 				if serveURL != "" {
-					_ = proto.FetchContinueRequest{RequestID: e.RequestID, URL: serveURL + entry.path}.Call(page)
+					// A URL per page (serveCached ignores the query): pages of one browser context
+					// share its HTTP cache, and a bundle too large for it fails with
+					// ERR_CACHE_WRITE_FAILURE on every page but the one downloading it.
+					hitURL := serveURL + entry.path + "?page=" + string(page.TargetID)
+					_ = proto.FetchContinueRequest{RequestID: e.RequestID, URL: hitURL}.Call(page)
 					return
 				}
 				_ = proto.FetchFulfillRequest{
