@@ -72,8 +72,8 @@ chunk. On an older Odoo, each worker gets a fixed chunk as before.
 - `--visible`, `--debug` and a single `--test` keep the Hoot UI and the fixed split.
 - Headless Hoot is what Odoo's CI runs, and it does not always behave like the UI: a test can
   fail only headless, and a file whose first test is `test.skip` runs none of its tests
-  (Hoot erases the empty file suite while it registers the file). The engine reports what
-  Hoot runs.
+  (Hoot erases the empty file suite while it registers the file). The engine logs a warning
+  that names the tests Hoot left out.
 - More workers than free cores slows every test down: on a 12 core machine, 6 workers were
   no faster than 4 on `@mail`.
 

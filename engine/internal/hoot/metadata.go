@@ -17,6 +17,7 @@ import (
 type TestMeta struct {
 	Name string   `json:"name"`
 	Tags []string `json:"tags"`
+	Skip bool     `json:"skip"` // test.skip, or in a skipped describe: never run
 }
 
 type SuiteMeta struct {
@@ -64,9 +65,11 @@ const getMetadataJSFunc = `() => {
 	const hoot = window.odoo.loader.modules.get("@web/../lib/hoot/hoot");
 	const { tests, suites } = getHootDebug(hoot);
 	const testIds = [], testById = {}, suiteById = {}, testsBySuiteId = {};
-	for (const { id, fullName, tags } of tests.values()) {
+	for (const test of tests.values()) {
+		const { id, fullName, tags } = test;
 		testIds.push(id);
-		testById[id] = { name: fullName, tags: tags.map(t => t.id) };
+		const skip = Boolean(test.config?.skip || test.path?.some(job => job.config?.skip));
+		testById[id] = { name: fullName, tags: tags.map(t => t.id), skip };
 	}
 	for (const suite of suites.values()) {
 		const { id, fullName, weight } = suite;

@@ -195,13 +195,13 @@ func (set *startedSet) add(name string) {
 	set.names[name] = true
 }
 
-// Returns the ids among testIDs whose test never started.
+// Returns the ids among testIDs whose test never started, skipped tests left out.
 func (set *startedSet) notRun(testIDs []string, meta *hoot.Metadata) []string {
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	var ids []string
 	for _, id := range testIDs {
-		if !set.names[meta.TestByID[id].Name] {
+		if test := meta.TestByID[id]; !test.Skip && !set.names[test.Name] {
 			ids = append(ids, id)
 		}
 	}

@@ -75,4 +75,11 @@ func TestShardNotRun(t *testing.T) {
 	if notRun := started.notRun(ids, meta); !reflect.DeepEqual(notRun, []string{"b"}) {
 		t.Errorf("not run = %v, want [b]", notRun)
 	}
+	// A skipped test never starts, and is not missing.
+	skipped := meta.TestByID["b"]
+	skipped.Skip = true
+	meta.TestByID["b"] = skipped
+	if notRun := started.notRun(ids, meta); notRun != nil {
+		t.Errorf("not run = %v, want none once b is skipped", notRun)
+	}
 }

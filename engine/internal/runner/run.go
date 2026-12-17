@@ -394,12 +394,22 @@ func runPhase(ctx context.Context, chunks [][]string, pages []*rod.Page, wcfg wo
 		close(out)
 	}()
 	passed, failed = drain(out, onFailure)
-	// The files a failed shard page had claimed are not run by the others: report the tests
-	// that no page started.
-	if worker := failedWorker.Load(); wcfg.shard != "" && worker >= 0 && wcfg.multiCount == 0 {
-		if notRun := wcfg.shardStarted.notRun(chunks[0], wcfg.meta); len(notRun) > 0 {
-			log.TestsNotRun(int(worker), notRun)
-		}
+	// Report the tests that no page of the shard started: the files a failed page had
+	// claimed, that the others do not run. Not with --fail-fast, which stops on purpose.
+	if wcfg.shard == "" || wcfg.multiCount > 0 || wcfg.failFast || ctx.Err() != nil {
+		return passed, failed
+	}
+	notRun := wcfg.shardStarted.notRun(chunks[0], wcfg.meta)
+	if len(notRun) == 0 {
+		return passed, failed
+	}
+	if worker := failedWorker.Load(); worker >= 0 {
+		log.TestsNotRun(int(worker), notRun)
+	} else {
+		// Every page ended well, yet Hoot left tests out: headless Hoot drops all the tests of
+		// a file whose first test is test.skip. Say so, as the run is otherwise green.
+		log.LogLine("warn", fmt.Sprintf("⚠ Headless Hoot never ran %s tests, such as %s: a file whose first test is test.skip runs none of its tests",
+			log.Dyn(fmt.Sprint(len(notRun))), log.Dyn(fmt.Sprintf("%q", wcfg.meta.TestByID[notRun[0]].Name))))
 	}
 	return passed, failed
 }

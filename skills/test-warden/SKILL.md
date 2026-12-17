@@ -220,8 +220,8 @@ then prints each distinct failure with its stack and a `flaky_result` event (`pa
   workers runs Hoot headless, as the CI does, and the workers take the test files from one
   shared queue. A `--test`, `--visible` or `--debug` run keeps the Hoot UI. Headless Hoot
   differs from the UI: a test can fail only headless, and a file whose first test is
-  `test.skip` runs none of its tests (`run_done.total` is then lower than a UI run of the same
-  suite). Compare a surprising headless result with `--workers 1`, which uses the UI.
+  `test.skip` runs none of its tests: the engine then logs a `warn` line, `Headless Hoot never
+  ran N tests, such as "<name>"`, and the run stays green. Compare a surprising headless result with `--workers 1`, which uses the UI.
 - **The engine is not a timing tool.** It loads the suite with `debug=assets`, so the time of a
   test overstates what the CI pays. Measure a suite with odoo-bin and the
   timestamps of the server log.
