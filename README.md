@@ -60,6 +60,23 @@ Read from `engine/settings.json` at startup; every field is optional.
 Test metadata are read from the live suite page on every run, so new tests are picked up
 as soon as the server serves them.
 
+## Sharing test files between workers
+
+On an Odoo whose Hoot has the `shard` URL param (master since odoo/odoo#298850), a run with
+several workers gives every worker all the tests: their pages run Hoot headless, share one
+browser context, and each takes the next test file left in a queue that Hoot keeps in
+IndexedDB. A worker that is done early takes more work instead of waiting for the slowest
+chunk. On an older Odoo, each worker gets a fixed chunk as before.
+
+- The split is by test file, not by test: the longest file sets the floor of a run.
+- `--visible`, `--debug` and a single `--test` keep the Hoot UI and the fixed split.
+- Headless Hoot is what Odoo's CI runs, and it does not always behave like the UI: a test can
+  fail only headless, and a file whose first test is `test.skip` runs none of its tests
+  (Hoot erases the empty file suite while it registers the file). The engine reports what
+  Hoot runs.
+- More workers than free cores slows every test down: on a 12 core machine, 6 workers were
+  no faster than 4 on `@mail`.
+
 ## Exit codes
 
 | Code | Meaning |

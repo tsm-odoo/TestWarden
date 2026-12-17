@@ -216,8 +216,14 @@ then prints each distinct failure with its stack and a `flaky_result` event (`pa
   `--test` answers `test not found`.
 - **The per-test timeout is 15 s**, as in Odoo's `test_js.py` (`timeout=15000` in the URL); no
   flag changes it.
-- **The engine is not a timing tool.** It loads the suite with `debug=assets` and the Hoot UI,
-  so the time of a test overstates what the CI pays. Measure a suite with odoo-bin and the
+- **Headless runs.** On an Odoo whose Hoot has the `shard` param (master), a run with several
+  workers runs Hoot headless, as the CI does, and the workers take the test files from one
+  shared queue. A `--test`, `--visible` or `--debug` run keeps the Hoot UI. Headless Hoot
+  differs from the UI: a test can fail only headless, and a file whose first test is
+  `test.skip` runs none of its tests (`run_done.total` is then lower than a UI run of the same
+  suite). Compare a surprising headless result with `--workers 1`, which uses the UI.
+- **The engine is not a timing tool.** It loads the suite with `debug=assets`, so the time of a
+  test overstates what the CI pays. Measure a suite with odoo-bin and the
   timestamps of the server log.
 - **`--console`** forwards `console.log`, `info`, `debug` and `warn` lines that Hoot did not
   print itself (nothing inside a console group, nothing with Hoot's styled header), with the test
