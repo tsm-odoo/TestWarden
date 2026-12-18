@@ -12,18 +12,17 @@ description: >-
 
 # TestWarden
 
-TestWarden runs the Hoot tests of an Odoo server in parallel headless Chrome pages, much faster
-than the odoo-bin runner. It has two parts:
+TestWarden runs Odoo Hoot tests in parallel headless Chrome pages, faster than odoo-bin. Two
+parts:
 
 - the engine, `engine/dist/engine-<os>-<arch>` of this repo: it launches Chrome, drives the test
   pages, prints one JSON object per line on stdout and exits with a code that says what happened.
   A script or an agent runs the engine and reads its JSON;
-- the client, `release/test-warden.cjs`: it starts the engine and draws a terminal UI for a
-  person. Same flags, same exit code.
+- the client, `release/test-warden.cjs`: starts the engine with a terminal UI. Same flags and
+  exit code.
 
-Every flag, event and exit code is listed in `engine/README.md` of this repo, and
-`<engine> --help` prints the flags of the binary at hand. This skill says how to use them, and
-what a result is worth.
+`engine/README.md` lists every flag, event and exit code; `<engine> --help` prints the binary's
+flags. This skill covers usage and reading results.
 
 ## 1. A database built from the code under test
 
@@ -40,8 +39,8 @@ cd "$ODOO" && python3 odoo-bin -d "$DB" --addons-path="$ADDONS" \
 - Hoot only runs the tests of INSTALLED modules: install everything the suites need at creation.
   For an enterprise module, add the enterprise checkout to the addons path, and install
   `web_enterprise` when the test depends on the edition (the design tokens differ).
-- Never `-u`, and never `-i` on an existing database to run a test: it rebuilds every bundle and
-  changes the database. Install at creation, then only run.
+- Never `-u` or `-i` on an existing database to run a test: it rebuilds every bundle and changes
+  the database. Install at creation, then only run.
 - Keep the name under 63 characters. Postgres cuts a longer name, Odoo names the filestore after
   the uncut one, and every attachment read then fails.
 - A database copied with `createdb -T` from a database of another branch serves the bundles of
