@@ -44,6 +44,11 @@ an exact test name or suite names map to them). When its tests are those ids, it
 without loading again, so a single test costs one page load. Its load also warms the response
 cache the workers share, so they don't all fetch the test bundle themselves.
 
+Each run records how long every test took in `~/.cache/warden/durations.json`, by suite page.
+The next run of the same page cuts its chunks so they take about the same time (a test with no
+record counts as the median), and keeps the tests of a file together. With no record, the
+chunks have the same number of tests.
+
 Chrome binaries (auto-downloaded if `chrome` is unset) are cached at
 `~/.cache/warden/chrome-headless-shell/`.
 

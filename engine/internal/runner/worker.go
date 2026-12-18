@@ -172,6 +172,7 @@ type workerConfig struct {
 	multiCount    int           // when > 0, repeat testIDs this many times in-page via Hoot's multi config instead of reloading
 	multiBail     bool          // when multiCount > 0, whether Hoot should stop at the first failed repetition instead of running them all
 	mobile        bool          // Hoot's mobile preset: 375x667 viewport, like Odoo's MobileWebSuite
+	durations     *durationLog  // where to record each test's duration; nil: not recorded
 	console       bool          // forward console lines Hoot doesn't emit itself (log.Console)
 	workerTimeout time.Duration // fail the worker after this long without test progress; 0 disables
 }
@@ -312,11 +313,23 @@ func execPage(
 	warned := newWarnings()
 	// Nesting of console groups at the current point of the page's console (see --console).
 	groupDepth := 0
+	// A test lasts from its start line to the next line of Hoot's: the next test starting, its
+	// suite or the run ending.
+	var timedTest string
+	var timedSince time.Time
+	endTimedTest := func() {
+		if timedTest != "" && cfg.durations != nil {
+			cfg.durations.add(timedTest, time.Since(timedSince))
+		}
+		timedTest = ""
+	}
 	wait := page.Context(listenCtx).EachEvent(
 		func(consoleEvent *proto.RuntimeConsoleAPICalled) bool {
 			text := hoot.ArgsToText(consoleEvent.Args)
 			matched := false
 			if name, ok := hoot.ParseRunning(text); ok {
+				endTimedTest()
+				timedTest, timedSince = name, time.Now()
 				currentTestName = name
 				lastTest.Store(name)
 				tally.start(name)
@@ -326,6 +339,7 @@ func execPage(
 				matched = true
 			}
 			if suiteDone, ok := hoot.ParseSuiteDone(text); ok {
+				endTimedTest()
 				currentTestName = ""
 				tally.suiteEnded()
 				markProgress()
@@ -364,6 +378,7 @@ func execPage(
 				matched = true
 			}
 			if result, ok := hoot.ParseDone(text); ok {
+				endTimedTest()
 				currentTestName = ""
 				done <- result
 				return true

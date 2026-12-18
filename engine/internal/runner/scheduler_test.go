@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"test-warden/internal/hoot"
 )
@@ -136,13 +137,13 @@ func TestSplitTests(t *testing.T) {
 	}
 	for name, c := range cases {
 		input := ids(c.count)
-		splits := SplitTests(input, c.workers, c.minLoad)
+		splits := SplitTests(input, c.workers, c.minLoad, nil)
 		if len(splits) != c.wantSplits {
 			t.Errorf("%s: got %d splits", name, len(splits))
 		}
 		checkSplit(t, name, input, splits)
 	}
-	if splits := SplitTests(nil, 4, 0); splits != nil {
+	if splits := SplitTests(nil, 4, 0, nil); splits != nil {
 		t.Errorf("empty: got %v", splits)
 	}
 }
@@ -194,6 +195,58 @@ func TestPreloadMatches(t *testing.T) {
 	for name, tc := range cases {
 		if got := preloadMatches(meta, tc.preload, tc.chunk); got != tc.want {
 			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestSplitTestsByDuration(t *testing.T) {
+	input := ids(6)
+	// One slow test first: equal counts would put it with two others on the same worker.
+	durations := map[string]int{input[0]: 900, input[1]: 100, input[2]: 100, input[3]: 100, input[4]: 100}
+	splits := SplitTests(input, 3, 0, durations)
+	checkSplit(t, "by duration", input, splits)
+	want := [][]string{input[:1], input[1:4], input[4:]}
+	if fmt.Sprint(splits) != fmt.Sprint(want) {
+		t.Errorf("got %v, want %v (the unknown test counts as the median, 100)", splits, want)
+	}
+	if splits := SplitTests(input, 3, 0, map[string]int{"other": 5}); len(splits) != 3 || len(splits[0]) != 2 {
+		t.Errorf("without a duration of these tests: got %v, want equal sizes", splits)
+	}
+}
+
+func TestDurationsRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if got := loadDurations("/web/tests"); len(got) != 0 {
+		t.Fatalf("no file: got %v", got)
+	}
+	saveDurations("/web/tests", map[string]int{"a": 10, "b": 20})
+	saveDurations("/web/tests", map[string]int{"b": 30})
+	saveDurations("/web/tests?preset=mobile", map[string]int{"a": 99})
+	got := loadDurations("/web/tests")
+	if got["a"] != 10 || got["b"] != 30 || len(got) != 2 {
+		t.Errorf("got %v", got)
+	}
+	log := newDurationLog()
+	log.add("web/form/save record", 1500*time.Millisecond)
+	log.add("not in the metadata", time.Second)
+	if got := log.byID(idByName(schedulerMeta())); len(got) != 1 || got["aaaaaaa1"] != 1500 {
+		t.Errorf("byID: got %v", got)
+	}
+}
+
+func TestSplitByWeightUsesEveryWorker(t *testing.T) {
+	for n := 1; n <= 12; n++ {
+		for count := 1; count <= 5; count++ {
+			input := ids(n)
+			weights := make([]int, n)
+			for i := range weights {
+				weights[i] = (i*7919)%13 + 1
+			}
+			splits := splitByWeight(input, weights, count)
+			checkSplit(t, fmt.Sprintf("n=%d count=%d", n, count), input, splits)
+			if len(splits) != min(n, count) {
+				t.Errorf("n=%d count=%d: %d slices", n, count, len(splits))
+			}
 		}
 	}
 }
