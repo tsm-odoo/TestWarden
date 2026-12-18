@@ -31,14 +31,6 @@ func TestWorkerURL(t *testing.T) {
 	}
 }
 
-func TestMetaURL(t *testing.T) {
-	got := MetaURL("http://localhost:8069", "/web/tests")
-	q := query(t, got)
-	if q.Get("loglevel") != "0" || q.Get("manual") != "true" || q.Has("id") {
-		t.Errorf("got %s", got)
-	}
-}
-
 func TestDebugURL(t *testing.T) {
 	got := DebugURL("http://localhost:8069", "/web/tests", "deadbeef")
 	q := query(t, got)
@@ -78,6 +70,22 @@ func TestParseTestRef(t *testing.T) {
 		}
 		if !isName && ref.ID() != input {
 			t.Errorf("%q: ID=%q", input, ref.ID())
+		}
+	}
+}
+
+// Expected ids computed with Hoot's own generateHash.
+func TestJobID(t *testing.T) {
+	cases := map[string]string{
+		"@bus":           "001e9640",
+		"@mail/activity": "e6313427",
+		"@mail/core/common/thread/display \"quoted\" name": "450c4b7c",
+		"é ünïcode 😀 test":                                 "edd33182",
+		"":                                                 "00000000",
+	}
+	for name, want := range cases {
+		if got := JobID(name); got != want {
+			t.Errorf("JobID(%q) = %q, want %q", name, got, want)
 		}
 	}
 }

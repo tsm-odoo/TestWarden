@@ -157,3 +157,43 @@ func TestPartitionFocusRequired(t *testing.T) {
 		t.Errorf("got %v / %v", focus, other)
 	}
 }
+
+func TestPreloadIDs(t *testing.T) {
+	cases := map[string]struct {
+		suites []string
+		test   string
+		want   []string
+	}{
+		"test id":     {nil, "deadbeef", []string{"deadbeef"}},
+		"test name":   {nil, "@mail/activity", []string{hoot.JobID("@mail/activity")}},
+		"suites":      {[]string{"@bus", "@mail"}, "", []string{hoot.JobID("@bus"), hoot.JobID("@mail")}},
+		"whole suite": {nil, "", []string{}},
+	}
+	for name, tc := range cases {
+		if got := PreloadIDs(tc.suites, tc.test); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestPreloadMatches(t *testing.T) {
+	meta := schedulerMeta()
+	cases := map[string]struct {
+		preload []string
+		chunk   []string
+		want    bool
+	}{
+		"same test":                      {[]string{"aaaaaaa1"}, []string{"aaaaaaa1"}, true},
+		"other test":                     {[]string{"aaaaaaa1"}, []string{"aaaaaaa2"}, false},
+		"name guess missed":              {[]string{"ffffffff"}, []string{"aaaaaaa1"}, false},
+		"whole suite":                    {[]string{"s3"}, []string{"bbbbbbb1"}, true},
+		"suite split across workers":     {[]string{"s1"}, []string{"aaaaaaa1", "aaaaaaa2"}, false},
+		"suite with tests filtered out":  {[]string{"s2"}, []string{"aaaaaaa3", "aaaaaaa6"}, false},
+		"whole page with a skipped test": {nil, []string{"aaaaaaa1", "aaaaaaa2", "aaaaaaa3", "aaaaaaa6", "bbbbbbb1"}, false},
+	}
+	for name, tc := range cases {
+		if got := preloadMatches(meta, tc.preload, tc.chunk); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+}

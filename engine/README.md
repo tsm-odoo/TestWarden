@@ -38,8 +38,11 @@ browser workers, and reports results as JSON lines on stdout. Run it from this d
 }
 ```
 
-Test metadata are read from the suite page on every run. That page load also warms the
-response cache the workers share, so they don't all fetch the test bundle themselves.
+Test metadata are read from the suite page on every run, in worker 0's page. That page loads
+with the ids the filters most likely select (Hoot's ids are hashes of the full names, so an id,
+an exact test name or suite names map to them). When its tests are those ids, it runs them
+without loading again, so a single test costs one page load. Its load also warms the response
+cache the workers share, so they don't all fetch the test bundle themselves.
 
 Chrome binaries (auto-downloaded if `chrome` is unset) are cached at
 `~/.cache/warden/chrome-headless-shell/`.

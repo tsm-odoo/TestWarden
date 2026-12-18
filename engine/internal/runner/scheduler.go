@@ -82,6 +82,56 @@ func isRunnable(tags []string, mobile bool) bool {
 	return true
 }
 
+// Guesses, before any page has loaded, the ids FilterIDs will resolve: Hoot's ids are hashes of
+// the full names, so a test given by its id or exact full name and suites given by name map
+// to their ids. Nil selects the whole suite page.
+func PreloadIDs(suiteNames []string, testID string) []string {
+	if testID != "" {
+		if ref := hoot.ParseTestRef(testID); !ref.IsName() {
+			return []string{ref.ID()}
+		}
+		return []string{hoot.JobID(testID)}
+	}
+	ids := make([]string, len(suiteNames))
+	for i, name := range suiteNames {
+		ids[i] = hoot.JobID(name)
+	}
+	return ids
+}
+
+// Reports whether a page loaded with preloadIDs runs exactly chunk: every test of the
+// preloaded tests and suites (the whole page for none), and nothing else. Hoot filters skip and
+// preset tags its own way, so a selection holding a test FilterIDs left out never matches.
+func preloadMatches(meta *hoot.Metadata, preloadIDs, chunk []string) bool {
+	loaded := make(map[string]bool)
+	if len(preloadIDs) == 0 {
+		for id := range meta.TestByID {
+			loaded[id] = true
+		}
+	}
+	for _, id := range preloadIDs {
+		if _, ok := meta.TestByID[id]; ok {
+			loaded[id] = true
+			continue
+		}
+		if _, ok := meta.SuiteByID[id]; !ok {
+			return false
+		}
+		for _, test := range meta.TestsBySuiteID[id] {
+			loaded[test.ID] = true
+		}
+	}
+	if len(loaded) != len(chunk) {
+		return false
+	}
+	for _, id := range chunk {
+		if !loaded[id] {
+			return false
+		}
+	}
+	return true
+}
+
 // Hoot tag for tests that need the page to hold the real focus (tags set on a describe
 // block are inherited by its tests).
 const focusRequiredTag = "focus required"
