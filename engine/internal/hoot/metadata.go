@@ -1,17 +1,15 @@
-// Test metadata: loads Hoot in a throwaway page and reads every registered test and suite.
+// Test metadata: loads Hoot in a page and reads every registered test and suite.
 
 package hoot
 
 import (
+	"context"
 	"fmt"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
-
-	"test-warden/internal/auth"
-	"test-warden/internal/browser"
 )
 
 type TestMeta struct {
@@ -71,37 +69,20 @@ const getMetadataJSFunc = `() => {
 	return { testById, suiteById, testsBySuiteId };
 }`
 
-// Fetch opens a page, sets the auth cookie, navigates to metaURL, waits for Hoot to
-// initialise, evaluates and returns the test metadata then close the page. This is also
-// the run's one and only warm-up pass: caching the page's requests here means every worker
-// that later navigates to the same suite finds the big test bundle (and get_definitions /
-// all_dependencies calls) already cached, instead of racing each other to fetch it.
-func Fetch(rodBrowser *rod.Browser, metaURL, serverURL string, cookie *auth.Cookie) (*Metadata, error) {
-	page, err := rodBrowser.Page(proto.TargetCreateTarget{URL: "about:blank"})
-	if err != nil {
-		return nil, fmt.Errorf("create page: %w", err)
-	}
-	defer page.Close()
-	if err := (proto.NetworkSetCookies{
-		Cookies: []*proto.NetworkCookieParam{{
-			Name:   cookie.Name,
-			Value:  cookie.Value,
-			Domain: cookie.Domain,
-			Path:   "/",
-		}},
-	}.Call(page)); err != nil {
-		return nil, fmt.Errorf("set cookie: %w", err)
-	}
-	if err := browser.SetupPageCache(page, serverURL); err != nil {
-		return nil, fmt.Errorf("setup cache: %w", err)
-	}
+// Load navigates page to pageURL, waits for Hoot to register its tests and returns their
+// metadata. Hoot registers every test whatever the ids of the URL, so a worker page loaded
+// for its own tests reads the metadata of the whole suite.
+func Load(ctx context.Context, page *rod.Page, pageURL string) (*Metadata, error) {
 	// Enable Runtime to receive exception events before navigating.
 	if err := (proto.RuntimeEnable{}.Call(page)); err != nil {
 		return nil, fmt.Errorf("enable runtime: %w", err)
 	}
 	// Capture the first unhandled exception or console.error; a non-nil pointer means abort.
+	// The listener stops with Load, the page may live on as a worker.
+	listenCtx, stopListening := context.WithCancel(ctx)
+	defer stopListening()
 	var globalErr atomic.Pointer[string]
-	go page.EachEvent(
+	go page.Context(listenCtx).EachEvent(
 		func(consoleEvent *proto.RuntimeConsoleAPICalled) bool {
 			if consoleEvent.Type != proto.RuntimeConsoleAPICalledTypeError {
 				return false
@@ -120,7 +101,7 @@ func Fetch(rodBrowser *rod.Browser, metaURL, serverURL string, cookie *auth.Cook
 		},
 	)()
 
-	if err := page.Navigate(metaURL); err != nil {
+	if err := page.Navigate(pageURL); err != nil {
 		return nil, fmt.Errorf("navigate: %w", err)
 	}
 	// Poll until Hoot has discovered at least one test (tests.size > 0), fail fast if a

@@ -1,4 +1,4 @@
-// URL builders for the Hoot test pages (metadata, worker and debug URLs).
+// URL builders for the Hoot test pages (worker and debug URLs).
 
 package hoot
 
@@ -11,11 +11,6 @@ import (
 func IsMobilePreset(suitePath string) bool {
 	parsed, err := url.Parse(suitePath)
 	return err == nil && parsed.Query().Get("preset") == "mobile"
-}
-
-// Returns a URL that loads Hoot without starting tests.
-func MetaURL(serverURL, suitePath string) string {
-	return fmt.Sprintf("%s%s?debug=assets&timeout=15000&loglevel=0&manual=true", serverURL, suitePath)
 }
 
 // Returns a URL for a worker to run a specific set of tests. bail=true adds &bail=1 to

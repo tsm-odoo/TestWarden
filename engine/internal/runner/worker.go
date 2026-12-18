@@ -176,6 +176,23 @@ type workerConfig struct {
 	workerTimeout time.Duration // fail the worker after this long without test progress; 0 disables
 }
 
+// Creates a worker's page in its own incognito context. The caller closes it.
+func newWorkerPage(ctx context.Context, browser *rod.Browser, workerID int, cfg workerConfig) (*rod.Page, error) {
+	incognito, err := browser.Incognito()
+	if err != nil {
+		return nil, err
+	}
+	return setupPage(ctx, incognito, workerID, cfg)
+}
+
+// The URL a worker loads, its test ids are injected apart (injectTestIDs). Bail stops Hoot at
+// the first failed repetition. Forced on for --run-until-fail's multi batch (no point grinding
+// through 200k more reps once one has failed) but left off for --flaky-check, which needs
+// every repetition to run so the final ratio covers all of them.
+func workerURL(cfg workerConfig) string {
+	return hoot.WorkerURL(cfg.serverURL, cfg.suitePath, nil, cfg.failFast || cfg.multiBail, cfg.debugTest, cfg.debugLogs)
+}
+
 // Creates a worker's page (cookie, cache, focus and viewport emulation). The caller closes it.
 func setupPage(
 	ctx context.Context,
@@ -241,12 +258,13 @@ func setupPage(
 }
 
 // Navigates page to the worker URL and runs one full test cycle. All events (failures,
-// done) are sent on out.
+// done) are sent on out. loaded: the page already holds testIDs, loaded by startCacheWarm.
 func execPage(
 	ctx context.Context,
 	page *rod.Page,
 	workerID int,
 	testIDs []string,
+	loaded bool,
 	cfg workerConfig,
 	out chan<- event,
 ) (execErr error) {
@@ -375,18 +393,15 @@ func execPage(
 		wait()
 		close(listenerDone)
 	}()
-	// Bail stops Hoot at the first failed repetition. Forced on for --run-until-fail's multi
-	// batch (no point grinding through 200k more reps once one has failed) but left off for
-	// --flaky-check, which needs every repetition to run so the final ratio covers all of them.
-	bail := cfg.failFast || cfg.multiBail
-	workerURL := hoot.WorkerURL(cfg.serverURL, cfg.suitePath, nil, bail, cfg.debugTest, cfg.debugLogs)
-	removeIDs, err := injectTestIDs(page, testIDs)
-	if err != nil {
-		return fmt.Errorf("inject test ids: %w", err)
-	}
-	defer removeIDs()
-	if err := page.Navigate(workerURL); err != nil {
-		return fmt.Errorf("navigate: %w", err)
+	if !loaded {
+		removeIDs, err := injectTestIDs(page, testIDs)
+		if err != nil {
+			return fmt.Errorf("inject test ids: %w", err)
+		}
+		defer removeIDs()
+		if err := page.Navigate(workerURL(cfg)); err != nil {
+			return fmt.Errorf("navigate: %w", err)
+		}
 	}
 	if cfg.multiCount > 0 {
 		if err := configureMulti(ctx, page, testIDs, cfg.multiCount, pageErr); err != nil {

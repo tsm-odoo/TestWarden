@@ -95,10 +95,29 @@ func run(ctx context.Context, cfg Config) int {
 	}
 	done()
 
-	// Kicked off right after auth: besides reading the test metadata, its navigation warms
-	// the shared response cache, so workers don't all race each other to fetch the bundle.
-	metaURL := hoot.MetaURL(cfg.ServerURL, cfg.SuitePath)
-	warmCh := startCacheWarm(rodBrowser, metaURL, cfg.ServerURL, cookie)
+	// multiBail controls whether Hoot stops early on the first failed repetition: true for
+	// --run-until-fail (hunting for a failure, so stop as soon as one turns up) and false for
+	// --flaky-check (every repetition must run so the final ratio reflects all of them).
+	multiBail := cfg.TestID != "" && cfg.RunUntilFail && !cfg.Debug
+	wcfg := workerConfig{
+		serverURL:     cfg.ServerURL,
+		suitePath:     cfg.SuitePath,
+		cookie:        cookie,
+		failFast:      cfg.FailFast,
+		browserWsURL:  wsURL,
+		debugTest:     cfg.Debug || (cfg.Visible && cfg.TestID != ""),
+		debugLogs:     cfg.Debug || cfg.Visible,
+		cpuThrottling: cfg.CPUThrottling,
+		multiBail:     multiBail,
+		mobile:        mobile,
+		console:       cfg.Console,
+		workerTimeout: cfg.WorkerTimeout,
+	}
+	// Kicked off right after auth: worker 0's page loads the suite with the ids the filters
+	// most likely resolve to. Besides reading the test metadata, its navigation warms the
+	// shared response cache, so workers don't all race each other to fetch the bundle.
+	preloadIDs := PreloadIDs(cfg.SuiteNames, cfg.TestID)
+	warmCh := startCacheWarm(ctx, rodBrowser, wcfg, preloadIDs)
 
 	if cfg.FlakyRuns > 0 {
 		if cfg.TestID == "" {
@@ -111,7 +130,10 @@ func run(ctx context.Context, cfg Config) int {
 		}
 	}
 
-	meta, err := waitCacheWarm(ctx, warmCh)
+	page0, meta, err := waitCacheWarm(ctx, warmCh)
+	if page0 != nil {
+		defer page0.Close()
+	}
 	if ctx.Err() != nil {
 		return ExitInterrupted
 	}
@@ -141,37 +163,18 @@ func run(ctx context.Context, cfg Config) int {
 		log.Warn("tests_resolve", "hint", "test requires focus, running it on a single worker")
 		singleTestWorkers = 1
 	}
-	// multiBail controls whether Hoot stops early on the first failed repetition: true for
-	// --run-until-fail (hunting for a failure, so stop as soon as one turns up) and false for
-	// --flaky-check (every repetition must run so the final ratio reflects all of them).
 	multiCount := 0
-	multiBail := false
 	switch {
-	case cfg.TestID != "" && cfg.RunUntilFail && !cfg.Debug:
+	case multiBail:
 		multiCount = multiRunBatch
-		multiBail = true
 	case cfg.FlakyRuns > 0:
 		// Every worker runs its own multiCount repetitions of the same test, so split the
 		// requested total across workers: --flaky-check N means N repetitions overall, not N per
 		// worker (rounded up, so the actual total can be slightly above N).
 		multiCount = (cfg.FlakyRuns + singleTestWorkers - 1) / singleTestWorkers
 	}
-	wcfg := workerConfig{
-		serverURL:     cfg.ServerURL,
-		suitePath:     cfg.SuitePath,
-		cookie:        cookie,
-		meta:          meta,
-		failFast:      cfg.FailFast,
-		browserWsURL:  wsURL,
-		debugTest:     cfg.Debug || (cfg.Visible && cfg.TestID != ""),
-		debugLogs:     cfg.Debug || cfg.Visible,
-		cpuThrottling: cfg.CPUThrottling,
-		multiCount:    multiCount,
-		multiBail:     multiBail,
-		mobile:        mobile,
-		console:       cfg.Console,
-		workerTimeout: cfg.WorkerTimeout,
-	}
+	wcfg.meta = meta
+	wcfg.multiCount = multiCount
 	if cfg.TestID != "" {
 		testName := cfg.TestID
 		if test, ok := meta.TestByID[testIDs[0]]; ok {
@@ -232,21 +235,22 @@ func run(ctx context.Context, cfg Config) int {
 		}
 	}
 
-	// Create browser pages once (workers_launch). Pages are reused across runs and phases.
+	// Worker 0 runs its first chunk on the page it loaded the metadata with, without loading
+	// it again, when the ids it loaded with select that very chunk.
+	preloaded := preloadMatches(meta, preloadIDs, phases[0][0])
+
+	// Create the other browser pages once (workers_launch). Pages are reused across runs and
+	// phases.
 	done = log.Step("workers_launch")
 	pages := make([]*rod.Page, workerCount)
 	setupOK := make([]bool, workerCount)
 	navReady := make(chan struct{}, workerCount)
+	pages[0], setupOK[0] = page0, true
+	navReady <- struct{}{}
 
-	for i := range workerCount {
+	for i := 1; i < workerCount; i++ {
 		go func(id int) {
-			b, err := rodBrowser.Incognito()
-			if err != nil {
-				log.Error("worker_error", "worker", id, "err", err.Error())
-				navReady <- struct{}{}
-				return
-			}
-			page, err := setupPage(ctx, b, id, wcfg)
+			page, err := newWorkerPage(ctx, rodBrowser, id, wcfg)
 			if err != nil {
 				log.Error("worker_error", "worker", id, "err", err.Error())
 				navReady <- struct{}{}
@@ -268,7 +272,7 @@ func run(ctx context.Context, cfg Config) int {
 	done()
 
 	defer func() {
-		for _, browserPage := range pages {
+		for _, browserPage := range pages[1:] {
 			if browserPage != nil {
 				browserPage.Close()
 			}
@@ -312,7 +316,8 @@ func run(ctx context.Context, cfg Config) int {
 				// about to run alone.
 				_, _ = pages[0].Activate()
 			}
-			phasePassed, phaseFailed := runPhase(ctx, chunks, pages, wcfg, onFailure)
+			phasePassed, phaseFailed := runPhase(ctx, chunks, pages, preloaded, wcfg, onFailure)
+			preloaded = false
 			passed += phasePassed
 			failed += phaseFailed
 		}
@@ -338,15 +343,15 @@ func run(ctx context.Context, cfg Config) int {
 }
 
 // Runs each chunk on the page with the same index, all in parallel, and returns the
-// combined tally once every one of them is done.
-func runPhase(ctx context.Context, chunks [][]string, pages []*rod.Page, wcfg workerConfig, onFailure func()) (passed, failed int) {
+// combined tally once every one of them is done. preloaded: page 0 already holds chunk 0.
+func runPhase(ctx context.Context, chunks [][]string, pages []*rod.Page, preloaded bool, wcfg workerConfig, onFailure func()) (passed, failed int) {
 	out := make(chan event, 256)
 	var runWg sync.WaitGroup
 	for i, chunk := range chunks {
 		runWg.Add(1)
 		go func(id int, ids []string, page *rod.Page) {
 			defer runWg.Done()
-			err := execPage(ctx, page, id, ids, wcfg, out)
+			err := execPage(ctx, page, id, ids, preloaded && id == 0, wcfg, out)
 			if err != nil && ctx.Err() == nil {
 				out <- event{kind: kindError, worker: id, stack: err.Error()}
 			}
@@ -373,33 +378,46 @@ func waitForQuit(ctx context.Context) {
 	}
 }
 
-// Result of the background hoot.Fetch kicked off by startCacheWarm.
+// Result of the background page load kicked off by startCacheWarm.
 type metaFetchResult struct {
+	page *rod.Page // worker 0's, also set on a failed load for the caller to close
 	meta *hoot.Metadata
 	err  error
 }
 
-// Starts the suite's one and only page fetch as soon as we have a cookie. It reads the
-// test metadata and, through its navigation, warms the shared response cache in the
-// background while the remaining setup runs.
-func startCacheWarm(rodBrowser *rod.Browser, metaURL, serverURL string, cookie *auth.Cookie) <-chan metaFetchResult {
+// Sets up worker 0's page as soon as we have a cookie and loads the suite in it with
+// preloadIDs. It reads the test metadata and, through its navigation, warms the shared
+// response cache in the background while the remaining setup runs.
+func startCacheWarm(ctx context.Context, rodBrowser *rod.Browser, wcfg workerConfig, preloadIDs []string) <-chan metaFetchResult {
 	resultCh := make(chan metaFetchResult, 1)
 	go func() {
-		meta, err := hoot.Fetch(rodBrowser, metaURL, serverURL, cookie)
-		resultCh <- metaFetchResult{meta: meta, err: err}
+		page, err := newWorkerPage(ctx, rodBrowser, 0, wcfg)
+		if err != nil {
+			resultCh <- metaFetchResult{err: err}
+			return
+		}
+		removeIDs, err := injectTestIDs(page, preloadIDs)
+		if err != nil {
+			resultCh <- metaFetchResult{page: page, err: fmt.Errorf("inject test ids: %w", err)}
+			return
+		}
+		meta, err := hoot.Load(ctx, page, workerURL(wcfg))
+		removeIDs()
+		resultCh <- metaFetchResult{page: page, meta: meta, err: err}
 	}()
 	return resultCh
 }
 
-// Waits for the metadata fetch started by startCacheWarm, under a labeled step.
-func waitCacheWarm(ctx context.Context, warmCh <-chan metaFetchResult) (*hoot.Metadata, error) {
+// Waits for the page load started by startCacheWarm, under a labeled step. The page is
+// returned even with an error, for the caller to close; nil when the wait was cancelled.
+func waitCacheWarm(ctx context.Context, warmCh <-chan metaFetchResult) (*rod.Page, *hoot.Metadata, error) {
 	done := log.Step("meta_fetch")
 	defer done()
 	select {
 	case result := <-warmCh:
-		return result.meta, result.err
+		return result.page, result.meta, result.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 }
 

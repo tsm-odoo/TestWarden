@@ -2,6 +2,11 @@
 
 package hoot
 
+import (
+	"fmt"
+	"unicode/utf16"
+)
+
 // TestRef identifies a single test by its 8-char hex hash ID (as reported by Hoot in the
 // metadata) or by its name, a substring of the full "/" joined name.
 type TestRef struct {
@@ -38,4 +43,14 @@ func isHexID(hexStr string) bool {
 		}
 	}
 	return true
+}
+
+// JobID returns the id Hoot gives the test or suite of this full name (generateHash in
+// hoot_utils.js: a 32-bit string hash over the UTF-16 code units, as 8 hex digits).
+func JobID(fullName string) string {
+	var hash int32
+	for _, unit := range utf16.Encode([]rune(fullName)) {
+		hash = hash<<5 - hash + int32(unit)
+	}
+	return fmt.Sprintf("%08x", uint32(hash))
 }
