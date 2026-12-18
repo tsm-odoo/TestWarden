@@ -165,9 +165,15 @@ func Launch(ctx context.Context, chromePath string, visible, touch bool) (wsURL 
 		bin = chromePath
 	}
 
-	port, err := freePort(9222)
-	if err != nil {
-		return "", nil, fmt.Errorf("find free port: %w", err)
+	// Port 0 lets Chrome pick a free port and print it: runs started at the same moment all saw
+	// the same free port, and the Chrome that could not bind it never answered. A visible run
+	// keeps 9222 and up, the port a person opens in chrome://inspect.
+	port := 0
+	if visible {
+		var err error
+		if port, err = freePort(9222); err != nil {
+			return "", nil, fmt.Errorf("find free port: %w", err)
+		}
 	}
 
 	chromeLaunch := launcher.New().Headless(false)
