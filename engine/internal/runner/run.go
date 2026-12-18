@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/proto"
 
 	"test-warden/internal/auth"
 	"test-warden/internal/browser"
+	"test-warden/internal/daemon"
 	"test-warden/internal/hoot"
 	"test-warden/internal/log"
 )
@@ -61,14 +63,43 @@ func exitCode(ctx context.Context, code int) int {
 
 func run(ctx context.Context, cfg Config) int {
 	mobile := hoot.IsMobilePreset(cfg.SuitePath)
-	done := log.Step("chrome_launch")
-	wsURL, killChrome, err := browser.Launch(ctx, cfg.ChromePath, cfg.Visible, mobile)
-	if err != nil {
-		log.Error("chrome_launch", "err", err)
-		return 2
+	// A run with nothing to show borrows Chrome, its session and its browser contexts from the
+	// daemon when one runs. The contexts go back when the lease is released or the process ends.
+	var lease *daemon.Lease
+	if !cfg.Visible && !cfg.Debug && !cfg.PauseBeforeExit {
+		claimStart := time.Now()
+		var err error
+		lease, err = daemon.Claim(ctx, cfg.ServerURL, cfg.Workers, mobile)
+		if ctx.Err() != nil {
+			return ExitInterrupted
+		}
+		if err != nil {
+			log.Warn("daemon", "err", err, "hint", "running without the daemon")
+		}
+		if lease != nil {
+			defer lease.Release()
+			cfg.Workers = len(lease.Contexts)
+			log.LogLine("info", fmt.Sprintf("ℹ Using the daemon: %s workers, after %s",
+				log.Dyn(fmt.Sprintf("%d", cfg.Workers)), log.Dyn(time.Since(claimStart).Round(time.Millisecond).String())))
+		}
 	}
-	defer killChrome()
-	done()
+
+	var wsURL, dbName string
+	var cookie *auth.Cookie
+	if lease != nil {
+		wsURL, dbName, cookie = lease.WSURL, lease.DB, lease.Cookie
+	} else {
+		done := log.Step("chrome_launch")
+		var killChrome func()
+		var err error
+		wsURL, killChrome, err = browser.Launch(ctx, cfg.ChromePath, cfg.Visible, mobile)
+		if err != nil {
+			log.Error("chrome_launch", "err", err)
+			return 2
+		}
+		defer killChrome()
+		done()
+	}
 	rodBrowser := rod.New().ControlURL(wsURL).Context(ctx)
 	if err := rodBrowser.Connect(); err != nil {
 		if ctx.Err() != nil {
@@ -77,23 +108,27 @@ func run(ctx context.Context, cfg Config) int {
 		log.Error("chrome_connect", "err", err)
 		return 2
 	}
-	defer rodBrowser.Close()
+	// Closing the browser would close the daemon's Chrome: a lease only closes its pages.
+	if lease == nil {
+		defer rodBrowser.Close()
 
-	done = log.Step("db_fetch")
-	dbName, err := auth.GetDatabase(cfg.ServerURL)
-	if err != nil {
-		log.Error("db_fetch", "err", err)
-		return 2
-	}
-	done()
+		done := log.Step("db_fetch")
+		var err error
+		dbName, err = auth.GetDatabase(cfg.ServerURL)
+		if err != nil {
+			log.Error("db_fetch", "err", err)
+			return 2
+		}
+		done()
 
-	done = log.StepLabel("auth", fmt.Sprintf("Authenticating to %s", log.Dyn(dbName)))
-	cookie, err := auth.Authenticate(cfg.ServerURL, dbName, "admin", "admin")
-	if err != nil {
-		log.Error("auth", "err", err)
-		return 2
+		done = log.StepLabel("auth", fmt.Sprintf("Authenticating to %s", log.Dyn(dbName)))
+		cookie, err = auth.Authenticate(cfg.ServerURL, dbName, "admin", "admin")
+		if err != nil {
+			log.Error("auth", "err", err)
+			return 2
+		}
+		done()
 	}
-	done()
 
 	// multiBail controls whether Hoot stops early on the first failed repetition: true for
 	// --run-until-fail (hunting for a failure, so stop as soon as one turns up) and false for
@@ -110,6 +145,7 @@ func run(ctx context.Context, cfg Config) int {
 		cpuThrottling: cfg.CPUThrottling,
 		multiBail:     multiBail,
 		mobile:        mobile,
+		contexts:      leaseContexts(lease),
 		console:       cfg.Console,
 		workerTimeout: cfg.WorkerTimeout,
 	}
@@ -246,7 +282,7 @@ func run(ctx context.Context, cfg Config) int {
 
 	// Create the other browser pages once (workers_launch). Pages are reused across runs and
 	// phases.
-	done = log.Step("workers_launch")
+	done := log.Step("workers_launch")
 	pages := make([]*rod.Page, workerCount)
 	setupOK := make([]bool, workerCount)
 	navReady := make(chan struct{}, workerCount)
@@ -435,6 +471,13 @@ func idByName(meta *hoot.Metadata) map[string]string {
 		out[test.Name] = id
 	}
 	return out
+}
+
+func leaseContexts(lease *daemon.Lease) []proto.BrowserBrowserContextID {
+	if lease == nil {
+		return nil
+	}
+	return lease.Contexts
 }
 
 func drain(out <-chan event, onFailure func()) (passed, failed int) {

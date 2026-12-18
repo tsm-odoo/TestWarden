@@ -57,6 +57,31 @@ engine and every Chrome instance it spawns. The engine is piped to `systemd-run 
 --scope` with that value as `MemoryHigh`: a soft limit, so Linux reclaims caches and
 throttles the group under pressure instead of OOM-killing it.
 
+## Daemon
+
+For many runs in a row (an agent loop), keep Chrome and the Odoo session of each server alive
+between runs:
+
+```bash
+./dist/engine-linux-amd64 start   # once; a no-op if it runs already
+./dist/engine-linux-amd64 --server http://localhost:8069 --test '<full test name>'
+./dist/engine-linux-amd64 status  # slots, queue, contexts and targets in Chrome
+./dist/engine-linux-amd64 stop    # quits, and its Chrome with it
+```
+
+- A run with nothing to show (no `--visible`, `--debug` or `--pause-before-exit`) uses the
+  daemon when one answers on `~/.cache/warden/daemon.sock`, and runs alone otherwise. A daemon
+  of another engine binary is not used: the run warns, then runs alone.
+- Every run gets fresh incognito contexts. They are disposed when its connection to the
+  daemon closes, also when the run crashes or is killed.
+- `--slots N` (default: the number of cores, a container's CPU quota included) caps the workers
+  of all the runs together. A run gets at most `--workers` of them, at most N, and waits behind
+  earlier runs for free ones. `start --slots N` on a running daemon resizes it at once: runs in
+  progress keep their workers, and new runs wait until they fit.
+- It quits after `--idle-timeout` (default `30m`) without any run. Chrome dies with it, even on
+  `kill -9`. Its output goes to `~/.cache/warden/daemon.log`.
+- `start`, `stop` and `status` print one `{"type":"daemon","state":...}` line.
+
 ## Exit codes
 
 | Code | Meaning |

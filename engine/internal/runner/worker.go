@@ -166,19 +166,26 @@ type workerConfig struct {
 	meta          *hoot.Metadata
 	failFast      bool
 	browserWsURL  string
-	debugTest     bool          // add &debugTest=true to worker URL (single test, visible mode)
-	debugLogs     bool          // run Hoot at its debug log level (visible or debug mode)
-	cpuThrottling int           // CPU throttling factor (0-100), applied via CDP
-	multiCount    int           // when > 0, repeat testIDs this many times in-page via Hoot's multi config instead of reloading
-	multiBail     bool          // when multiCount > 0, whether Hoot should stop at the first failed repetition instead of running them all
-	mobile        bool          // Hoot's mobile preset: 375x667 viewport, like Odoo's MobileWebSuite
-	durations     *durationLog  // where to record each test's duration; nil: not recorded
-	console       bool          // forward console lines Hoot doesn't emit itself (log.Console)
-	workerTimeout time.Duration // fail the worker after this long without test progress; 0 disables
+	debugTest     bool                            // add &debugTest=true to worker URL (single test, visible mode)
+	debugLogs     bool                            // run Hoot at its debug log level (visible or debug mode)
+	cpuThrottling int                             // CPU throttling factor (0-100), applied via CDP
+	multiCount    int                             // when > 0, repeat testIDs this many times in-page via Hoot's multi config instead of reloading
+	multiBail     bool                            // when multiCount > 0, whether Hoot should stop at the first failed repetition instead of running them all
+	mobile        bool                            // Hoot's mobile preset: 375x667 viewport, like Odoo's MobileWebSuite
+	contexts      []proto.BrowserBrowserContextID // lent by the daemon, by worker id; nil: each worker makes its own
+	durations     *durationLog                    // where to record each test's duration; nil: not recorded
+	console       bool                            // forward console lines Hoot doesn't emit itself (log.Console)
+	workerTimeout time.Duration                   // fail the worker after this long without test progress; 0 disables
 }
 
-// Creates a worker's page in its own incognito context. The caller closes it.
+// Creates a worker's page in its own incognito context, lent by the daemon if any. The caller
+// closes it.
 func newWorkerPage(ctx context.Context, browser *rod.Browser, workerID int, cfg workerConfig) (*rod.Page, error) {
+	if workerID < len(cfg.contexts) {
+		lent := *browser
+		lent.BrowserContextID = cfg.contexts[workerID]
+		return setupPage(ctx, &lent, workerID, cfg)
+	}
 	incognito, err := browser.Incognito()
 	if err != nil {
 		return nil, err

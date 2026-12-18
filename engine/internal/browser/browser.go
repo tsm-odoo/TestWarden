@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"time"
 
 	"github.com/go-rod/rod/lib/launcher"
 
@@ -225,5 +226,20 @@ func Launch(ctx context.Context, chromePath string, visible, touch bool) (wsURL 
 	if err != nil {
 		return "", nil, err
 	}
-	return url, chromeLaunch.Cleanup, nil
+	// Waits for Chrome to exit (after a Browser.close) and removes its profile; kills it when
+	// it doesn't exit within 5s, as a hung Chrome never would.
+	kill = func() {
+		exited := make(chan struct{})
+		go func() {
+			chromeLaunch.Cleanup()
+			close(exited)
+		}()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			chromeLaunch.Kill()
+			<-exited
+		}
+	}
+	return url, kill, nil
 }
