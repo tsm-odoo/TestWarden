@@ -224,7 +224,7 @@ func setupPage(
 			parsedURL.Host, parsedURL.Host, page.TargetID)
 	}
 
-	if err := wardenbrowser.SetupPageCache(page, cfg.serverURL); err != nil {
+	if err := wardenbrowser.SetupPageCache(page, cfg.serverURL, cfg.cookie); err != nil {
 		page.Close()
 		return nil, fmt.Errorf("setup cache: %w", err)
 	}

@@ -6,6 +6,7 @@ package browser
 import (
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,9 +14,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
+
+	"test-warden/internal/auth"
 )
 
 // Matches the model_names form field in get_definitions' multipart POST body.
@@ -30,9 +34,14 @@ type callKwBody struct {
 	} `json:"params"`
 }
 
-var globalCache = &responseCache{
-	entries: make(map[string]*cachedEntry),
-	byPath:  make(map[string]*cachedEntry),
+var globalCache = newResponseCache()
+
+func newResponseCache() *responseCache {
+	return &responseCache{
+		entries:  make(map[string]*cachedEntry),
+		byPath:   make(map[string]*cachedEntry),
+		inflight: make(map[string]*download),
+	}
 }
 
 type cachedEntry struct {
@@ -43,9 +52,16 @@ type cachedEntry struct {
 }
 
 type responseCache struct {
-	mu      sync.Mutex
-	entries map[string]*cachedEntry
-	byPath  map[string]*cachedEntry
+	mu       sync.Mutex
+	entries  map[string]*cachedEntry
+	byPath   map[string]*cachedEntry
+	inflight map[string]*download
+}
+
+// A download of a missed key, which every page missing the same key waits for.
+type download struct {
+	done  chan struct{}
+	entry *cachedEntry // nil if it failed
 }
 
 func (cache *responseCache) get(key string) (*cachedEntry, bool) {
@@ -55,15 +71,96 @@ func (cache *responseCache) get(key string) (*cachedEntry, bool) {
 	return entry, ok
 }
 
-func (cache *responseCache) setIfAbsent(key string, entry *cachedEntry) {
+// Stores entry under key unless one is there already, and returns the stored one.
+func (cache *responseCache) setIfAbsent(key string, entry *cachedEntry) *cachedEntry {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if _, exists := cache.entries[key]; exists {
-		return
+	if existing, exists := cache.entries[key]; exists {
+		return existing
 	}
 	entry.path = "/" + strconv.Itoa(len(cache.entries))
 	cache.entries[key] = entry
 	cache.byPath[entry.path] = entry
+	return entry
+}
+
+// Returns the entry of key, downloading it once for all the pages that miss it at the same
+// time. Nil if the download failed or did not answer 2xx.
+func (cache *responseCache) fetch(key string, request *proto.NetworkRequest, cookie *auth.Cookie) *cachedEntry {
+	cache.mu.Lock()
+	if entry, ok := cache.entries[key]; ok {
+		cache.mu.Unlock()
+		return entry
+	}
+	if pending, ok := cache.inflight[key]; ok {
+		cache.mu.Unlock()
+		<-pending.done
+		return pending.entry
+	}
+	pending := &download{done: make(chan struct{})}
+	cache.inflight[key] = pending
+	cache.mu.Unlock()
+
+	if entry := downloadEntry(request, cookie); entry != nil {
+		pending.entry = cache.setIfAbsent(key, entry)
+	}
+	cache.mu.Lock()
+	delete(cache.inflight, key)
+	cache.mu.Unlock()
+	close(pending.done)
+	return pending.entry
+}
+
+// Redirects are not followed: an expired session answers with a redirect to the login page,
+// which must not be cached as the requested resource.
+var downloadClient = &http.Client{
+	Timeout: 60 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// Sends the paused request from Go with the session cookie. Chrome's own Accept-Encoding is
+// dropped so that Go asks for gzip and hands back the decoded body.
+func downloadEntry(request *proto.NetworkRequest, cookie *auth.Cookie) *cachedEntry {
+	var body io.Reader
+	if request.Method == "POST" {
+		body = strings.NewReader(request.PostData)
+	}
+	httpRequest, err := http.NewRequest(request.Method, request.URL, body)
+	if err != nil {
+		return nil
+	}
+	for name, value := range request.Headers {
+		if strings.EqualFold(name, "Accept-Encoding") || strings.EqualFold(name, "Cookie") {
+			continue
+		}
+		httpRequest.Header.Set(name, value.Str())
+	}
+	httpRequest.AddCookie(&http.Cookie{Name: cookie.Name, Value: cookie.Value})
+	response, err := downloadClient.Do(httpRequest)
+	if err != nil {
+		return nil
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil
+	}
+	bodyBytes, err := io.ReadAll(response.Body)
+	if err != nil {
+		return nil
+	}
+	var headers []*proto.FetchHeaderEntry
+	for name, values := range response.Header {
+		for _, value := range values {
+			headers = append(headers, &proto.FetchHeaderEntry{Name: name, Value: value})
+		}
+	}
+	return &cachedEntry{
+		status:  response.StatusCode,
+		headers: patchHeaders(stripEncodingHeaders(headers), "public, max-age=31536000"),
+		body:    bodyBytes,
+	}
 }
 
 func (cache *responseCache) getByPath(path string) (*cachedEntry, bool) {
@@ -120,7 +217,7 @@ func isLoopback(serverURL string) bool {
 }
 
 // Force aggressive Cache-Control headers on all responses to speed up reloads.
-func SetupPageCache(page *rod.Page, serverURL string) error {
+func SetupPageCache(page *rod.Page, serverURL string, cookie *auth.Cookie) error {
 	_ = proto.ServiceWorkerEnable{}.Call(page)
 	_ = proto.ServiceWorkerUnregister{ScopeURL: serverURL}.Call(page)
 	if err := (proto.FetchEnable{}).Call(page); err != nil {
@@ -133,7 +230,7 @@ func SetupPageCache(page *rod.Page, serverURL string) error {
 		serveURL = cacheServerURL()
 	}
 	go page.EachEvent(func(e *proto.FetchRequestPaused) bool {
-		go handleFetchPaused(page, e, serveURL)
+		go handleFetchPaused(page, e, serveURL, cookie)
 		return false
 	})()
 	return nil
@@ -179,17 +276,20 @@ func cacheKey(e *proto.FetchRequestPaused) (key string) {
 	return ""
 }
 
-func handleFetchPaused(page *rod.Page, e *proto.FetchRequestPaused, serveURL string) {
+func handleFetchPaused(page *rod.Page, e *proto.FetchRequestPaused, serveURL string, cookie *auth.Cookie) {
 	key := cacheKey(e)
 
 	// Request stage: no response yet, serve from cache if possible.
 	if e.ResponseStatusCode == nil {
 		if key != "" {
-			if entry, hit := globalCache.get(key); hit {
-				if serveURL != "" {
+			// A miss is downloaded from Go rather than read back from Chrome with
+			// Fetch.getResponseBody, which sends the whole body base64 encoded over CDP.
+			if serveURL != "" {
+				if entry := globalCache.fetch(key, e.Request, cookie); entry != nil {
 					_ = proto.FetchContinueRequest{RequestID: e.RequestID, URL: serveURL + entry.path}.Call(page)
 					return
 				}
+			} else if entry, hit := globalCache.get(key); hit {
 				_ = proto.FetchFulfillRequest{
 					RequestID:       e.RequestID,
 					ResponseCode:    entry.status,
