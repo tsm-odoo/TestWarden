@@ -1,9 +1,15 @@
 package browser
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-rod/rod/lib/proto"
+
+	"test-warden/internal/auth"
 )
 
 func paused(resourceType proto.NetworkResourceType, method, url, body string) *proto.FetchRequestPaused {
@@ -99,5 +105,59 @@ func TestPatchHeaders(t *testing.T) {
 	}
 	if len(input) != 2 || input[0].Value != "no-cache" || input[1].Value != "text/javascript" {
 		t.Errorf("input modified: %v", headerMap(input))
+	}
+}
+
+func TestFetchDownloadsOnce(t *testing.T) {
+	var hits atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		<-release
+		if cookie, err := request.Cookie("session_id"); err != nil || cookie.Value != "s3cr3t" {
+			t.Errorf("session cookie: %v %v", cookie, err)
+		}
+		writer.Header().Set("Content-Type", "text/javascript")
+		writer.Write([]byte("console.log(1)"))
+	}))
+	defer server.Close()
+	cache := newResponseCache()
+	cookie := &auth.Cookie{Name: "session_id", Value: "s3cr3t"}
+	request := &proto.NetworkRequest{Method: "GET", URL: server.URL + "/web/assets/x.js"}
+	entries := make(chan *cachedEntry, 3)
+	for range 3 {
+		go func() { entries <- cache.fetch(request.URL, request, cookie) }()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	first := <-entries
+	for range 2 {
+		if entry := <-entries; entry != first {
+			t.Errorf("concurrent fetches got different entries")
+		}
+	}
+	if hits.Load() != 1 {
+		t.Errorf("server hit %d times, want 1", hits.Load())
+	}
+	if first == nil || string(first.body) != "console.log(1)" || first.path == "" {
+		t.Fatalf("entry: %+v", first)
+	}
+	if got := headerMap(first.headers)["Cache-Control"]; got != "public, max-age=31536000" {
+		t.Errorf("Cache-Control: %q", got)
+	}
+}
+
+func TestFetchSkipsRedirects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, "/web/login", http.StatusSeeOther)
+	}))
+	defer server.Close()
+	cache := newResponseCache()
+	request := &proto.NetworkRequest{Method: "GET", URL: server.URL + "/web/assets/x.js"}
+	if entry := cache.fetch(request.URL, request, &auth.Cookie{Name: "session_id"}); entry != nil {
+		t.Errorf("redirect cached: %+v", entry)
+	}
+	if _, hit := cache.get(request.URL); hit {
+		t.Errorf("redirect stored in the cache")
 	}
 }
