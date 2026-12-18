@@ -175,6 +175,11 @@ func run(ctx context.Context, cfg Config) int {
 	}
 	wcfg.meta = meta
 	wcfg.multiCount = multiCount
+	// Repetitions of one test (multi) tell nothing about the split of the next run.
+	durations := loadDurations(cfg.SuitePath)
+	if multiCount == 0 {
+		wcfg.durations = newDurationLog()
+	}
 	if cfg.TestID != "" {
 		testName := cfg.TestID
 		if test, ok := meta.TestByID[testIDs[0]]; ok {
@@ -196,12 +201,12 @@ func run(ctx context.Context, cfg Config) int {
 			chunks[i] = testIDs
 		}
 		phases = [][][]string{chunks}
-	} else if chunks := SplitTests(testIDs, cfg.Workers, cfg.MinLoad); len(chunks) > 1 {
+	} else if chunks := SplitTests(testIDs, cfg.Workers, cfg.MinLoad, durations); len(chunks) > 1 {
 		focusIDs, otherIDs := partitionFocusRequired(meta, testIDs)
 		if len(focusIDs) > 0 {
 			log.LogLine("info", fmt.Sprintf("ℹ %s tests require focus, they run on a single worker after the others",
 				log.Dyn(fmt.Sprintf("%d", len(focusIDs)))))
-			chunks = SplitTests(otherIDs, cfg.Workers, cfg.MinLoad)
+			chunks = SplitTests(otherIDs, cfg.Workers, cfg.MinLoad, durations)
 		}
 		if len(chunks) > 0 {
 			phases = append(phases, chunks)
@@ -324,6 +329,9 @@ func run(ctx context.Context, cfg Config) int {
 		if ctx.Err() != nil {
 			return ExitInterrupted
 		}
+		if wcfg.durations != nil {
+			saveDurations(cfg.SuitePath, wcfg.durations.byID(idByName(meta)))
+		}
 		log.RunDone(runNum, passed, failed, passed+failed, cfg.RunUntilFail && failed == 0)
 		if cfg.FlakyRuns > 0 {
 			log.FlakyResult(passed, failed, passed+failed)
@@ -419,6 +427,14 @@ func waitCacheWarm(ctx context.Context, warmCh <-chan metaFetchResult) (*rod.Pag
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()
 	}
+}
+
+func idByName(meta *hoot.Metadata) map[string]string {
+	out := make(map[string]string, len(meta.TestByID))
+	for id, test := range meta.TestByID {
+		out[test.Name] = id
+	}
+	return out
 }
 
 func drain(out <-chan event, onFailure func()) (passed, failed int) {
