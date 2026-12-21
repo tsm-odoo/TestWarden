@@ -166,19 +166,33 @@ type workerConfig struct {
 	meta          *hoot.Metadata
 	failFast      bool
 	browserWsURL  string
-	debugTest     bool          // add &debugTest=true to worker URL (single test, visible mode)
-	debugLogs     bool          // run Hoot at its debug log level (visible or debug mode)
-	cpuThrottling int           // CPU throttling factor (0-100), applied via CDP
-	multiCount    int           // when > 0, repeat testIDs this many times in-page via Hoot's multi config instead of reloading
-	multiBail     bool          // when multiCount > 0, whether Hoot should stop at the first failed repetition instead of running them all
-	mobile        bool          // Hoot's mobile preset: 375x667 viewport, like Odoo's MobileWebSuite
-	durations     *durationLog  // where to record each test's duration; nil: not recorded
-	console       bool          // forward console lines Hoot doesn't emit itself (log.Console)
-	workerTimeout time.Duration // fail the worker after this long without test progress; 0 disables
+	debugTest     bool                            // add &debugTest=true to worker URL (single test, visible mode)
+	debugLogs     bool                            // run Hoot at its debug log level (visible or debug mode)
+	cpuThrottling int                             // CPU throttling factor (0-100), applied via CDP
+	multiCount    int                             // when > 0, repeat testIDs this many times in-page via Hoot's multi config instead of reloading
+	multiBail     bool                            // when multiCount > 0, whether Hoot should stop at the first failed repetition instead of running them all
+	mobile        bool                            // Hoot's mobile preset: 375x667 viewport, like Odoo's MobileWebSuite
+	contexts      []proto.BrowserBrowserContextID // lent by the daemon, by worker id; nil: each worker makes its own
+	warm          bool                            // run on warm pages (warm.go)
+	warmTargets   []proto.TargetTargetID          // the warm page lent with each context, "" for none
+	durations     *durationLog                    // where to record each test's duration; nil: not recorded
+	console       bool                            // forward console lines Hoot doesn't emit itself (log.Console)
+	workerTimeout time.Duration                   // fail the worker after this long without test progress; 0 disables
 }
 
-// Creates a worker's page in its own incognito context. The caller closes it.
+// Creates a worker's page in its own incognito context, lent by the daemon if any. The caller
+// closes it.
 func newWorkerPage(ctx context.Context, browser *rod.Browser, workerID int, cfg workerConfig) (*rod.Page, error) {
+	if workerID < len(cfg.contexts) {
+		lent := *browser
+		lent.BrowserContextID = cfg.contexts[workerID]
+		if workerID < len(cfg.warmTargets) && cfg.warmTargets[workerID] != "" {
+			if page, err := attachWarmPage(ctx, &lent, workerID, cfg); err == nil {
+				return page, nil
+			}
+		}
+		return setupPage(ctx, &lent, workerID, cfg)
+	}
 	incognito, err := browser.Incognito()
 	if err != nil {
 		return nil, err
@@ -218,7 +232,15 @@ func setupPage(
 		page.Close()
 		return nil, fmt.Errorf("set cookie: %w", cookieErr)
 	}
+	if err := preparePage(page, workerID, cfg); err != nil {
+		page.Close()
+		return nil, err
+	}
+	return page, nil
+}
 
+// Sets up what lives in the CDP session of a page: cache, focus and viewport emulation.
+func preparePage(page *rod.Page, workerID int, cfg workerConfig) error {
 	devtoolsURL := ""
 	if parsedURL, err := url.Parse(cfg.browserWsURL); err == nil {
 		devtoolsURL = fmt.Sprintf("http://%s/devtools/inspector.html?ws=%s/devtools/page/%s",
@@ -226,36 +248,31 @@ func setupPage(
 	}
 
 	if err := wardenbrowser.SetupPageCache(page, cfg.serverURL, cfg.cookie); err != nil {
-		page.Close()
-		return nil, fmt.Errorf("setup cache: %w", err)
+		return fmt.Errorf("setup cache: %w", err)
 	}
 
 	if _, err := page.Activate(); err != nil {
-		page.Close()
-		return nil, fmt.Errorf("activate page: %w", err)
+		return fmt.Errorf("activate page: %w", err)
 	}
 	if err := (proto.EmulationSetFocusEmulationEnabled{Enabled: true}.Call(page)); err != nil {
-		page.Close()
-		return nil, fmt.Errorf("enable focus emulation: %w", err)
+		return fmt.Errorf("enable focus emulation: %w", err)
 	}
 	if cfg.mobile {
 		viewport := proto.EmulationSetDeviceMetricsOverride{Width: 375, Height: 667, DeviceScaleFactor: 1}
 		if err := viewport.Call(page); err != nil {
-			page.Close()
-			return nil, fmt.Errorf("set mobile viewport: %w", err)
+			return fmt.Errorf("set mobile viewport: %w", err)
 		}
 	}
 
 	if cfg.cpuThrottling > 0 {
 		rate := float64(cfg.cpuThrottling + 1)
 		if err := (proto.EmulationSetCPUThrottlingRate{Rate: rate}.Call(page)); err != nil {
-			page.Close()
-			return nil, fmt.Errorf("set cpu throttling: %w", err)
+			return fmt.Errorf("set cpu throttling: %w", err)
 		}
 	}
 
 	log.Info("worker_start", "worker", workerID, "devtools", devtoolsURL)
-	return page, nil
+	return nil
 }
 
 // Navigates page to the worker URL and runs one full test cycle. All events (failures,
@@ -408,27 +425,38 @@ func execPage(
 		wait()
 		close(listenerDone)
 	}()
-	if !loaded {
-		removeIDs, err := injectTestIDs(page, testIDs)
-		if err != nil {
-			return fmt.Errorf("inject test ids: %w", err)
-		}
-		defer removeIDs()
-		if err := page.Navigate(workerURL(cfg)); err != nil {
-			return fmt.Errorf("navigate: %w", err)
+	parked := false
+	if cfg.warm {
+		var err error
+		if parked, err = parkPage(ctx, page, cfg, pageErr); err != nil {
+			return err
 		}
 	}
-	if cfg.multiCount > 0 {
-		if err := configureMulti(ctx, page, testIDs, cfg.multiCount, pageErr); err != nil {
-			return fmt.Errorf("configure multi: %w", err)
+	if parked {
+		go runParked(listenCtx, page, testIDs, done, reportPageErr)
+	} else {
+		if !loaded {
+			removeIDs, err := injectTestIDs(page, testIDs)
+			if err != nil {
+				return fmt.Errorf("inject test ids: %w", err)
+			}
+			defer removeIDs()
+			if err := page.Navigate(workerURL(cfg)); err != nil {
+				return fmt.Errorf("navigate: %w", err)
+			}
 		}
-	}
-	if cfg.debugTest {
-		// In debug mode Hoot doesn't report the outcome in the console.Poll for it instead.
-		go pollDebugToolbar(ctx, page, done)
-	}
-	if err := clickPlayButton(ctx, page); err != nil {
-		return err
+		if cfg.multiCount > 0 {
+			if err := configureMulti(ctx, page, testIDs, cfg.multiCount, pageErr); err != nil {
+				return fmt.Errorf("configure multi: %w", err)
+			}
+		}
+		if cfg.debugTest {
+			// In debug mode Hoot doesn't report the outcome in the console.Poll for it instead.
+			go pollDebugToolbar(ctx, page, done)
+		}
+		if err := clickPlayButton(ctx, page); err != nil {
+			return err
+		}
 	}
 	log.Info("worker_run", "worker", workerID)
 
@@ -592,6 +620,8 @@ func stopHootRunner(page *rod.Page) {
 			runner = hoot.__debug__;
 		}
 		runner?.stop();
+		// A stopped runner does not start again: a warm page must load again.
+		if (window.__warden) window.__warden.stopped = true;
 	}`)
 }
 

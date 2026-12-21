@@ -13,7 +13,7 @@ browser workers, and reports results as JSON lines on stdout. Run it from this d
 | `--suite-path` | _(empty)_ | Skip the map and give the URL path directly (e.g. `/web/tests`); wins over `--suite` when set. With `preset=mobile` in its query, Chrome runs at 375x667 with touch events, and the `mobile` tests run instead of the `desktop` ones, like Odoo's `MobileWebSuite` |
 | `--suite-names` | _(all)_ | Comma-separated suite names to filter (e.g. `web,mail`) |
 | `--test` | _(all)_ | Run a single test by full name or 8-char hex ID |
-| `--workers` | `4` (or `workers` in `settings.json`) | Number of parallel browser contexts. With `--test`, every worker runs the same test independently while with `--suite-names` every test of the suite is split across workers. The `minLoad` based worker capping only applies to suites. Tests tagged `focus required` never run alongside another page: in a split run they go to a single worker once the others are done, and a single `--test` drops to one worker |
+| `--workers` | `4` (or `workers` in `settings.json`) | Number of parallel browser contexts. With `--test` and `--run-until-fail` or `--flaky-check`, every worker runs the same test independently; a plain `--test` run uses one worker. With `--suite-names` every test of the suite is split across workers. The `minLoad` based worker capping only applies to suites. Tests tagged `focus required` never run alongside another page: in a split run they go to a single worker once the others are done, and a single `--test` drops to one worker |
 | `--fail-fast` | `false` | Stop on the first failure (`bail=1`) |
 | `--run-until-fail` | `false` | Run tests (reloading pages) until a failure is found |
 | `--flaky-check` | `0` | Repeat a single test N times total (split across `--workers`, rounded up) without stopping on failure, then report a pass/fail ratio (requires `--test`; incompatible with `--run-until-fail`, `--fail-fast`, `--debug`) |
@@ -56,6 +56,49 @@ Set `memoryLimit` (Linux only, e.g. `"2G"`, `"512M"`) to cap the combined RAM us
 engine and every Chrome instance it spawns. The engine is piped to `systemd-run --user
 --scope` with that value as `MemoryHigh`: a soft limit, so Linux reclaims caches and
 throttles the group under pressure instead of OOM-killing it.
+
+## Daemon
+
+For many runs in a row (an agent loop), keep Chrome and the Odoo session of each server alive
+between runs:
+
+```bash
+./dist/engine-linux-amd64 start   # once; a no-op if it runs already
+./dist/engine-linux-amd64 --server http://localhost:8069 --test '<full test name>'
+./dist/engine-linux-amd64 status  # slots, queue, contexts and targets in Chrome
+./dist/engine-linux-amd64 stop    # quits, and its Chrome with it
+```
+
+- A run with nothing to show (no `--visible`, `--debug` or `--pause-before-exit`) uses the
+  daemon when one answers on `~/.cache/warden/daemon.sock`, and runs alone otherwise. A daemon
+  of another engine binary is not used: the run warns, then runs alone.
+- `WARDEN_DAEMON_DIR` puts the socket and the log in another folder, e.g. when `~/.cache/warden`
+  is read-only or shared by several machines (containers). Give it to the daemon and its runs.
+- Every run gets fresh incognito contexts. They are disposed when its connection to the
+  daemon closes, also when the run crashes or is killed.
+- `--slots N` (default: the number of cores, a container's CPU quota included) caps the workers
+  of all the runs together. A run gets at most `--workers` of them, at most N, and waits behind
+  earlier runs for free ones. `start --slots N` on a running daemon resizes it at once: runs in
+  progress keep their workers, and new runs wait until they fit.
+- `--warm-pages N` (default 0) keeps up to N test pages loaded between runs, about 370 MB of
+  RAM each. Without it, the daemon saves little. The engine patches Hoot's `module_set.hoot` in the test bundle so that a page parks
+  after its dry run and runs the tests of each next run without a new load. A page loads again
+  when the bundles on the server change (ETag), after 50 runs, and after a `--fail-fast` run
+  stopped it. The pages stay in the Chrome of their run: every idle Chrome with warm pages is
+  kept, so that runs at the same time keep theirs, and a run gets the Chrome with the most
+  pages of its key. Runs with `--flaky-check` or `--run-until-fail --test` load their pages as usual.
+  A run keeps one page per worker that got tests: a worker gets at least `minLoad` (15) tests,
+  so 54 tests use 3 workers and leave 3 pages, whatever `--workers`. A plain `--test` run uses
+  one worker. At its end a run logs `ℹ N pages left warm for the next run`, and why the others
+  were not kept. The daemon logs in again when its session check fails, and pages of the old
+  session are then not used.
+- `memoryLimit` in `settings.json` runs a run (and the daemon) in a `systemd-run --user` scope
+  with that `MemoryHigh`. Where `systemd-run` cannot create it (no user bus, as in a container)
+  the engine warns and runs without the cap. `IN_SYSTEMD_SCOPE=true` skips the scope.
+  `start`, `stop` and `status` never use it.
+- It quits after `--idle-timeout` (default `30m`) without any run. Chrome dies with it, even on
+  `kill -9`. Its output goes to `daemon.log`, next to the socket.
+- `start`, `stop` and `status` print one `{"type":"daemon","state":...}` line.
 
 ## Exit codes
 
