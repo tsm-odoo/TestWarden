@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { spawnSync, spawn } from 'child_process';
 import require$$0$2, { EventEmitter as EventEmitter$2 } from 'events';
 import path$1 from 'path';
 import { fileURLToPath } from 'url';
@@ -48509,6 +48509,14 @@ if (!arch || (process.platform !== "linux" && process.platform !== "darwin")) {
 }
 const WARDEN_BIN = path$1.join(ENGINE_DIR, "dist", `engine-${process.platform}-${arch}`);
 const STDERR_TAIL_LINES = 50;
+// The daemon commands go straight to the engine, which prints one JSON line.
+if (["start", "stop", "status"].includes(process.argv[2])) {
+    const result = spawnSync(WARDEN_BIN, process.argv.slice(2), {
+        cwd: ENGINE_DIR,
+        stdio: "inherit",
+    });
+    process.exit(result.status ?? 2);
+}
 let settings = {};
 try {
     settings = JSON.parse(fs$2.readFileSync(path$1.join(ENGINE_DIR, "settings.json"), "utf8"));
