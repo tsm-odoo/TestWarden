@@ -3,7 +3,7 @@
  * the terminal UI.
  */
 
-import { spawn } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { EventEmitter } from "events";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -23,6 +23,15 @@ if (!arch || (process.platform !== "linux" && process.platform !== "darwin")) {
 }
 const WARDEN_BIN = path.join(ENGINE_DIR, "dist", `engine-${process.platform}-${arch}`);
 const STDERR_TAIL_LINES = 50;
+
+// The daemon commands go straight to the engine, which prints one JSON line.
+if (["start", "stop", "status"].includes(process.argv[2])) {
+    const result = spawnSync(WARDEN_BIN, process.argv.slice(2), {
+        cwd: ENGINE_DIR,
+        stdio: "inherit",
+    });
+    process.exit(result.status ?? 2);
+}
 
 let settings: Record<string, any> = {};
 try {

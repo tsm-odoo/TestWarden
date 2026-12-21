@@ -133,6 +133,11 @@ func Load(ctx context.Context, page *rod.Page, pageURL string) (*Metadata, error
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	return Read(page)
+}
+
+// Read returns the metadata of the tests registered in page, already loaded.
+func Read(page *rod.Page) (*Metadata, error) {
 	res, err := page.Eval(getMetadataJSFunc)
 	if err != nil {
 		return nil, fmt.Errorf("could not fetch metadata: %w", err)

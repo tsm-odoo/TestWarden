@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"test-warden/internal/daemon"
 	"test-warden/internal/log"
 	"test-warden/internal/runner"
 )
@@ -69,15 +70,27 @@ const interruptGracePeriod = 5 * time.Second
 // by reexecInCgroupScope, so it doesn't try to pivot again.
 const inSystemdScopeEnv = "IN_SYSTEMD_SCOPE"
 
+// The fd on which the engine in the scope tells its parent that it started: systemd-run
+// exits with an error, and runs nothing, when it cannot create the scope (no user bus, as in
+// a container).
+const scopeStartedFDEnv = "WARDEN_SCOPE_STARTED_FD"
+
 // On Linux, re-executes the current binary under `systemd-run --user --scope` with a soft
 // MemoryHigh cap so the engine and every Chrome instance it spawns share a bounded memory
-// budget.
+// budget. When systemd-run cannot create the scope, warns and runs here, without the cap.
 func reexecInCgroupScope(limit string) {
 	if runtime.GOOS != "linux" || limit == "" {
 		return
 	}
 	if os.Getenv(inSystemdScopeEnv) == "true" {
-		log.LogLine("info", fmt.Sprintf("ℹ RAM limited by cgroup to %s", log.Dyn(limit)))
+		if os.Getenv(scopeStartedFDEnv) == "3" {
+			started := os.NewFile(3, "scope-started")
+			started.Write([]byte{1})
+			// Closed, so that no Chrome inherits it and the parent sees its end.
+			started.Close()
+			os.Unsetenv(scopeStartedFDEnv)
+			log.LogLine("info", fmt.Sprintf("ℹ RAM limited by cgroup to %s", log.Dyn(limit)))
+		}
 		return
 	}
 	systemdRun, err := exec.LookPath("systemd-run")
@@ -94,13 +107,27 @@ func reexecInCgroupScope(limit string) {
 		"-p", "MemoryHigh=" + limit,
 		"--", self,
 	}, os.Args[1:]...)
-	cmd := exec.Command(systemdRun, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), inSystemdScopeEnv+"=true")
-
-	if err := cmd.Start(); err != nil {
+	startedRead, startedWrite, err := os.Pipe()
+	if err != nil {
 		return
 	}
+	defer startedRead.Close()
+	cmd := exec.Command(systemdRun, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.ExtraFiles = []*os.File{startedWrite} // fd 3 in the child
+	cmd.Env = append(os.Environ(), inSystemdScopeEnv+"=true", scopeStartedFDEnv+"=3")
+
+	err = cmd.Start()
+	startedWrite.Close()
+	if err != nil {
+		return
+	}
+	startedCh := make(chan bool, 1)
+	go func() {
+		buf := make([]byte, 1)
+		n, _ := startedRead.Read(buf)
+		startedCh <- n > 0
+	}()
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -111,6 +138,12 @@ func reexecInCgroupScope(limit string) {
 	waitErr := cmd.Wait()
 	signal.Stop(sigChan)
 	close(sigChan)
+	if !<-startedCh {
+		// The engine never ran in the scope: systemd-run printed its reason on stderr.
+		log.Warn("memory_limit", "err", fmt.Sprintf("systemd-run could not apply memoryLimit %s", limit),
+			"hint", "running without the RAM cap; IN_SYSTEMD_SCOPE=true skips the scope (containers)")
+		return
+	}
 	var exitErr *exec.ExitError
 	switch {
 	case waitErr == nil:
@@ -124,7 +157,18 @@ func reexecInCgroupScope(limit string) {
 
 func main() {
 	appSettings, _ := loadSettings("settings.json")
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "start", "stop", "status":
+			// They start no Chrome: no scope, and one JSON line. start launches the daemon
+			// process, which goes through the scope itself.
+			os.Exit(daemonCommand(os.Args[1], os.Args[2:], appSettings))
+		}
+	}
 	reexecInCgroupScope(appSettings.MemoryLimit)
+	if len(os.Args) > 1 && os.Args[1] == "daemon" {
+		os.Exit(daemonCommand(os.Args[1], os.Args[2:], appSettings))
+	}
 
 	cfg := runner.Config{}
 	var suiteNames stringSlice
@@ -153,7 +197,7 @@ func main() {
 
 	hidden := map[string]bool{"rod": true}
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: warden [flags]\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage: warden [flags]\n       warden start|stop|status [--slots N] [--warm-pages N] [--idle-timeout 30m]\n\nFlags:\n")
 		flag.VisitAll(func(flagEntry *flag.Flag) {
 			if !hidden[flagEntry.Name] {
 				fmt.Fprintf(os.Stderr, "  -%s\n    \t%s\n", flagEntry.Name, flagEntry.Usage)
@@ -221,6 +265,58 @@ func main() {
 	}()
 
 	os.Exit(runner.Run(ctx, cfg))
+}
+
+// Runs a daemon subcommand and prints its outcome as one JSON line: start (in the background,
+// a no-op if one runs), stop, status, or daemon (the daemon process itself, in the foreground).
+func daemonCommand(command string, args []string, appSettings settings) int {
+	flags := flag.NewFlagSet(command, flag.ExitOnError)
+	slots := flags.Int("slots", daemon.DefaultSlots(), "Worker slots shared by all runs (start, daemon); start on a running daemon resizes it")
+	warmPages := flags.Int("warm-pages", 0, "Test pages kept loaded between runs, about 300 MB of RAM each, 0 disables (start, daemon)")
+	idleTimeout := flags.Duration("idle-timeout", 30*time.Minute, "Quit after this long without any run, 0 never (start, daemon)")
+	flags.Parse(args)
+	report := func(state string, status *daemon.Status, err error) int {
+		line := map[string]any{"type": "daemon", "state": state}
+		if status != nil {
+			line["status"] = status
+		}
+		if err != nil {
+			line["state"], line["error"] = "error", err.Error()
+		}
+		json.NewEncoder(os.Stdout).Encode(line)
+		if err != nil {
+			return 2
+		}
+		return 0
+	}
+	switch command {
+	case "daemon":
+		err := daemon.Serve(daemon.Config{ChromePath: appSettings.Chrome, Slots: max(*slots, 1), IdleTimeout: *idleTimeout, WarmPages: max(*warmPages, 0)})
+		return report("stopped", nil, err)
+	case "start":
+		// --slots on a running daemon resizes it: runs keep their workers, new ones wait.
+		slotsGiven := false
+		flags.Visit(func(f *flag.Flag) { slotsGiven = slotsGiven || f.Name == "slots" })
+		if slotsGiven {
+			if status, err := daemon.Resize(max(*slots, 1)); status != nil || err != nil {
+				return report("running", status, err)
+			}
+		}
+		status, err := daemon.Start(max(*slots, 1), max(*warmPages, 0), *idleTimeout)
+		return report("running", status, err)
+	case "stop":
+		running, err := daemon.Stop()
+		if !running && err == nil {
+			return report("not_running", nil, nil)
+		}
+		return report("stopped", nil, err)
+	default:
+		status, err := daemon.GetStatus()
+		if status == nil && err == nil {
+			return report("not_running", nil, nil)
+		}
+		return report("running", status, err)
+	}
 }
 
 // childExitCode follows the shell convention of 128 + signal number for a child killed by

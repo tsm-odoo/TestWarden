@@ -150,6 +150,7 @@ func downloadEntry(request *proto.NetworkRequest, cookie *auth.Cookie) *cachedEn
 	if err != nil {
 		return nil
 	}
+	bodyBytes = patchWarm(request.URL, bodyBytes)
 	var headers []*proto.FetchHeaderEntry
 	for name, values := range response.Header {
 		for _, value := range values {
@@ -317,11 +318,22 @@ func handleFetchPaused(page *rod.Page, e *proto.FetchRequestPaused, serveURL str
 			} else {
 				bodyBytes = []byte(result.Body)
 			}
-			globalCache.setIfAbsent(key, &cachedEntry{
+			patched := patchWarm(e.Request.URL, bodyBytes)
+			entry := globalCache.setIfAbsent(key, &cachedEntry{
 				status:  status,
 				headers: patchHeaders(stripEncodingHeaders(e.ResponseHeaders), "public, max-age=31536000"),
-				body:    bodyBytes,
+				body:    patched,
 			})
+			// The page gets the patched bundle too, not the one the server sent.
+			if len(patched) != len(bodyBytes) {
+				_ = proto.FetchFulfillRequest{
+					RequestID:       e.RequestID,
+					ResponseCode:    entry.status,
+					ResponseHeaders: entry.headers,
+					Body:            entry.body,
+				}.Call(page)
+				return
+			}
 		}
 	}
 	proto.FetchContinueResponse{
